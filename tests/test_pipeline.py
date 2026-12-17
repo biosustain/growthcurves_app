@@ -100,3 +100,28 @@ def test_no_drops_in_a_batch_curve():
     rng = np.random.default_rng(2)
     od = 0.05 * np.exp(0.3 * t) * (1 + 0.01 * rng.standard_normal(t.size))
     assert dilutions.detect(pd.Series(od, index=t)) == []
+
+
+def test_resplit_refits_when_a_cut_moves_by_seconds(monkeypatch):
+    monkeypatch.setattr(pipeline, "fit_curve", lambda t, y, options: ({}, {}))
+    t = np.arange(0, 6.001, 1 / 360)  # a read every 10 s
+    s = pd.Series(np.linspace(0.1, 1.0, t.size), index=t)
+    curves, fits = pipeline.analyse(pd.DataFrame({"R1": s}), {}, {"R1": [3.0]})
+    new, _ = pipeline.resplit(s, "R1", [3.0], [3.003], curves, fits, {})
+    assert [(c["start"], c["end"]) for c in new.values()] == [
+        (0.0, 3.003),
+        (3.003, 6.0),
+    ]
+    # display labels stay rounded
+    table = pipeline.summary_table(new)
+    assert table.index.get_level_values("segment").tolist() == [
+        "0.00-3.00",
+        "3.00-6.00",
+    ]
+
+
+def test_rekey_restores_ids_of_sessions_saved_with_rounded_ids():
+    c = {"reactor": "R1", "start": 0.0, "end": 3.003, "params": {"edited": True}}
+    curves, fits = pipeline.rekey({"R1 | 0.00-3.00": c}, {"R1 | 0.00-3.00": None})
+    cid = pipeline.curve_id("R1", 0.0, 3.003)
+    assert curves == {cid: c} and fits == {cid: None}

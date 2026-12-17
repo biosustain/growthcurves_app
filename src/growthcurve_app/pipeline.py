@@ -120,7 +120,24 @@ def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
 
 
 def curve_id(reactor: str, start: float, end: float) -> str:
-    return f"{reactor}{SEP}{start:.2f}-{end:.2f}"
+    """Identity of a curve: its reactor and full-precision boundaries, so moving a
+    boundary by a few seconds gives a new id. Use ``segment_label`` for display."""
+    return f"{reactor}{SEP}{float(start)!r}-{float(end)!r}"
+
+
+def segment_label(start: float, end: float) -> str:
+    """Display label of a segment (hours, rounded to two decimals)."""
+    return f"{start:.2f}-{end:.2f}"
+
+
+def rekey(
+    curves: dict[str, dict], fits: dict[str, dict | None]
+) -> tuple[dict[str, dict], dict[str, dict | None]]:
+    """Curves and fits keyed by ``curve_id`` of each curve's stored boundaries,
+    e.g. for sessions saved with ids rounded to two decimals."""
+    keys = {k: curve_id(c["reactor"], c["start"], c["end"]) for k, c in curves.items()}
+    new_fits = {keys[k]: v for k, v in fits.items() if k in keys}
+    return {keys[k]: c for k, c in curves.items()}, new_fits
 
 
 # --- fitting --------------------------------------------------------------------
@@ -248,7 +265,8 @@ def summary_table(curves: dict[str, dict]) -> pd.DataFrame:
     if not curves:
         return pd.DataFrame()
     index = pd.MultiIndex.from_tuples(
-        [tuple(cid.split(SEP, 1)) for cid in curves], names=["reactor", "segment"]
+        [(c["reactor"], segment_label(c["start"], c["end"])) for c in curves.values()],
+        names=["reactor", "segment"],
     )
     rows = [
         {"segment_start": c["start"], "segment_end": c["end"], **c["stats"]}
@@ -271,11 +289,11 @@ def params_table(curves: dict[str, dict], options: dict) -> pd.DataFrame:
         "smooth_mode",
     ]
     rows = []
-    for cid, c in curves.items():
+    for c in curves.values():
         used = {**options, **c["params"]}
         rows.append(
             {
-                "curve": cid,
+                "curve": f"{c['reactor']}{SEP}{segment_label(c['start'], c['end'])}",
                 **{k: used.get(k) for k in keys},
                 "lasso_points": len(c["used_times"]) if c["used_times"] else None,
                 "fit_t_min": c["stats"].get("fit_t_min"),

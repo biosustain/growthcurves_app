@@ -573,6 +573,17 @@ def _dilutions(mode: str, df: pd.DataFrame) -> dict | None:
 def review_and_results(df: pd.DataFrame):
     """Steps 2 and 3. A fragment, so reviewing a curve does not rerun the page."""
     curves, fits = ss["analysis_curves"], ss["analysis_fits"]
+    if any(
+        k != pipeline.curve_id(c["reactor"], c["start"], c["end"])
+        for k, c in curves.items()
+    ):  # session saved with rounded curve ids
+        sel = curves.get(ss.get("analysis_curve"))
+        curves, fits = pipeline.rekey(curves, fits)
+        ss["analysis_curves"], ss["analysis_fits"] = curves, fits
+        if sel is not None:
+            ss["analysis_curve"] = pipeline.curve_id(
+                sel["reactor"], sel["start"], sel["end"]
+            )
     options, dilutions = ss["analysis_options"], ss["analysis_dilutions"]
     if not curves:
         st.warning("No curves to review.")
