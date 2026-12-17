@@ -136,3 +136,71 @@ def test_stale_curves_are_those_the_data_no_longer_covers():
         "trimmed": {"reactor": "r2", "start": 12.0, "end": 20.0},
     }
     assert pipeline.stale_curves(df, curves) == ["excluded", "trimmed"]
+
+
+def test_stale_curves_need_two_readings_in_the_segment():
+    t = np.linspace(0, 10, 11)
+    df = pd.DataFrame({"r1": np.ones(11)}, index=t)
+    curves = {"one_read": {"reactor": "r1", "start": 9.5, "end": 10.0}}
+    assert pipeline.stale_curves(df, curves) == ["one_read"]
+
+
+def _fake_fits(monkeypatch):
+    fitted = []
+
+    def fit_curve(t, y, options):
+        fitted.append((float(t[0]), float(t[-1]), options.get("window_points")))
+        return {"fit": True}, {"mu_max": float(len(t))}
+
+    monkeypatch.setattr(pipeline, "fit_curve", fit_curve)
+    return fitted
+
+
+def test_refresh_refits_curves_whose_readings_changed(monkeypatch):
+    fitted = _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41), "r2": np.ones(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {"window_points": 5})
+    r1, r2 = (pipeline.curve_id(r, 0.0, 20.0) for r in ("r1", "r2"))
+    curves[r1]["params"] = {"window_points": 9}
+    curves[r1]["used_times"] = [1.0, 2.0, 3.0]
+    fitted.clear()
+
+    # r1 trimmed to 5-10 h (stays in the same segment); r2 unchanged
+    trimmed = df.copy()
+    trimmed.loc[(t < 5) | (t > 10), "r1"] = np.nan
+    assert pipeline.changed_curves(trimmed, curves) == [r1]
+    new, new_fits, dropped, refitted = pipeline.refresh(
+        trimmed, curves, fits, {"window_points": 5}
+    )
+
+    assert (dropped, refitted) == ([], [r1])
+    assert fitted == [(5.0, 10.0, 9)]  # own window size kept
+    assert new[r1]["stats"] == {"mu_max": 11.0} and new[r1]["used_times"] is None
+    assert new[r2] == curves[r2] and new_fits[r2] is fits[r2]
+    assert pipeline.changed_curves(trimmed, new) == []
+
+
+def test_refresh_notices_other_readings_with_the_same_times(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41)}, index=t)
+    curves, _ = pipeline.analyse(df, {})
+    assert pipeline.changed_curves(df * 1.01, curves) == list(curves)
+
+
+def test_signatures_survive_a_csv_round_trip_and_old_sessions_get_one(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.random.default_rng(0).random(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {})
+    restored = pd.read_csv(pd.io.common.StringIO(df.to_csv()), index_col=0)
+    assert pipeline.changed_curves(restored, curves) == []
+
+    old = {
+        k: {kk: v for kk, v in c.items() if kk != "signature"}
+        for k, c in curves.items()
+    }
+    assert pipeline.changed_curves(df, old) == []
+    new, _, _, refitted = pipeline.refresh(df, old, fits, {})
+    assert refitted == [] and all(c["signature"] for c in new.values())

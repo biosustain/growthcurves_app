@@ -610,11 +610,24 @@ def review_and_results(df: pd.DataFrame):
         cid = ss["analysis_curve"]
         c = curves[cid]
         t, y = _curve_data(cid)
-        if cid not in fits and not analyze.is_bad_fit(c["stats"]):
-            # e.g. after restoring a saved session: fits are not saved
-            fits[cid], _ = pipeline.fit_curve(
-                *_fit_data(cid)[:2], {**options, **c["params"]}
-            )
+        # Fits are not saved with a session: refit the missing ones shown here,
+        # the selected curve and, for the whole-run plot, its reactor's other curves
+        shown = (
+            [k for k, v in curves.items() if v["reactor"] == c["reactor"]]
+            if dilutions is not None
+            else [cid]
+        )
+        missing = [
+            k
+            for k in shown
+            if k not in fits and not analyze.is_bad_fit(curves[k]["stats"])
+        ]
+        if missing:
+            with st.spinner("Refitting curves of the restored session..."):
+                for k in missing:
+                    fits[k], _ = pipeline.fit_curve(
+                        *_fit_data(k)[:2], {**options, **curves[k]["params"]}
+                    )
         if _key("phase", cid) not in ss:
             _sync_controls(cid, t, y)
             _reset_refit_inputs(cid, {**options, **c["params"]})

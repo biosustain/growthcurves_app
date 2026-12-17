@@ -13,6 +13,7 @@ so results survive the session-state export (JSON). No Streamlit code here.
 
 from __future__ import annotations
 
+import hashlib
 import time
 
 import growthcurves as gc
@@ -119,18 +120,84 @@ def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
     return s[lower & (t <= end)]
 
 
+def curve_reads(df: pd.DataFrame, curve: dict) -> pd.Series | None:
+    """Readings of a stored curve in ``df``, or None if its reactor is gone."""
+    if curve["reactor"] not in df.columns:
+        return None
+    return curve_series(
+        reactor_series(df, curve["reactor"]), curve["start"], curve["end"]
+    )
+
+
+def signature(reads: pd.Series) -> str:
+    """Fingerprint of a curve's readings (times and ODs, rounded to 1e-9), stored
+    with its fit to notice when the readings change. Rounded so that a session
+    saved and restored as CSV keeps its fingerprints."""
+    tv = np.round(np.c_[reads.index.to_numpy(float), reads.to_numpy(float)], 9)
+    return hashlib.sha1(np.ascontiguousarray(tv).tobytes()).hexdigest()
+
+
 def stale_curves(df: pd.DataFrame, curves: dict[str, dict]) -> list[str]:
     """Ids of the curves ``df`` no longer covers: their reactor is not a column
-    of ``df``, or it has no readings in the curve's segment, e.g. after a reactor
-    was excluded, the time windows trimmed or another file uploaded."""
+    of ``df``, or it has fewer than two readings in the curve's segment, e.g.
+    after a reactor was excluded, the time windows trimmed or another file
+    uploaded."""
 
     def covered(c: dict) -> bool:
-        if c["reactor"] not in df.columns:
-            return False
-        t = reactor_series(df, c["reactor"]).index
-        return bool(((t >= c["start"]) & (t <= c["end"])).any())
+        reads = curve_reads(df, c)
+        return reads is not None and reads.size >= 2
 
     return [k for k, c in curves.items() if not covered(c)]
+
+
+def changed_curves(df: pd.DataFrame, curves: dict[str, dict]) -> list[str]:
+    """Ids of the covered curves whose readings in ``df`` differ from the ones
+    they were fitted to (e.g. time windows trimmed, other processing options or a
+    file with the same reactors uploaded). Curves without a stored signature
+    (sessions saved before signatures) are not listed."""
+    stale = set(stale_curves(df, curves))
+    return [
+        k
+        for k, c in curves.items()
+        if k not in stale
+        and c.get("signature") is not None
+        and c["signature"] != signature(curve_reads(df, c))
+    ]
+
+
+def refresh(
+    df: pd.DataFrame,
+    curves: dict[str, dict],
+    fits: dict[str, dict | None],
+    options: dict,
+) -> tuple[dict[str, dict], dict[str, dict | None], list[str], list[str]]:
+    """Bring stored curves in line with the current readings ``df``.
+
+    Curves ``df`` no longer covers are dropped. Curves whose readings changed are
+    refitted on all their current readings with their own options (global options
+    plus per-curve overrides); their lasso selection and manual edits are reset.
+    Curves without a signature get one. Returns new ``(curves, fits, dropped,
+    refitted)``.
+    """
+    dropped = stale_curves(df, curves)
+    changed = set(changed_curves(df, curves))
+    out_curves, out_fits = {}, {}
+    for k, c in curves.items():
+        if k in dropped:
+            continue
+        reads = curve_reads(df, c)
+        c = {**c, "signature": signature(reads)}
+        if k in changed:
+            out_fits[k], c["stats"] = fit_curve(
+                reads.index.to_numpy(float),
+                reads.to_numpy(float),
+                {**options, **c["params"]},
+            )
+            c["used_times"] = None
+        elif k in fits:
+            out_fits[k] = fits[k]
+        out_curves[k] = c
+    return out_curves, out_fits, dropped, sorted(changed, key=list(curves).index)
 
 
 def curve_id(reactor: str, start: float, end: float) -> str:
@@ -204,8 +271,9 @@ def analyse(
     """Fit every curve of every reactor.
 
     Returns ``(curves, fits)``, both keyed by curve id. A curve is
-    ``{"reactor", "start", "end", "stats", "params", "used_times"}``; ``params``
-    holds per-curve option overrides and ``used_times`` a lasso subset (or None).
+    ``{"reactor", "start", "end", "stats", "params", "used_times", "signature"}``;
+    ``params`` holds per-curve option overrides, ``used_times`` a lasso subset (or
+    None) and ``signature`` the fingerprint of the readings it was fitted to.
     """
     curves, fits = {}, {}
     for reactor in df.columns:
@@ -232,6 +300,7 @@ def _fit_segment(s, reactor, start, end, options, curves, fits):
         "stats": stats,
         "params": {},
         "used_times": None,
+        "signature": signature(c),
     }
 
 

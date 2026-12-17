@@ -92,6 +92,28 @@ def window_slider(label: str, key: str, stored, lo: float, hi: float, **kwargs):
     return st.slider(label, lo, hi, key=key, **kwargs)
 
 
+def clip_window(stored, lo: float, hi: float):
+    """A stored (start, end) window clipped to [lo, hi], or None if it does not
+    overlap [lo, hi] (or nothing is stored)."""
+    if not isinstance(stored, (tuple, list)) or len(stored) != 2:
+        return None
+    start, end = max(lo, float(stored[0])), min(hi, float(stored[1]))
+    return (start, end) if start < end else None
+
+
+def store_reactor_window(reactor, key: str, lo: float, hi: float):
+    """Store the reactor's window set on its slider, only if it narrows [lo, hi],
+    so a widened global window applies again to an unrestricted reactor. Stored
+    only when the slider is moved: a window clipped by a narrower global window is
+    kept as set."""
+    ranges = st.session_state.setdefault("dashboard_time_ranges", {})
+    start, end = st.session_state[key]
+    if (start, end) == (lo, hi):
+        ranges.pop(reactor, None)
+    else:
+        ranges[reactor] = (float(start), float(end))
+
+
 def option_key(name: str, value) -> str:
     """Widget key of an option saved under name, set to value when missing (e.g.
     after visiting another page). Keyed widgets keep their identity between reruns."""
@@ -185,6 +207,8 @@ with st.container(border=True, key="card_upload_1"):
         ),
         required=True,
         width="stretch",
+        # the loaded data is in the format of the previous type
+        on_change=callback_clear_raw_data,
     )
     st.session_state["reactor_type"] = reactor_type
     od_col, calibration_col, turbidostat_col = st.columns(3, gap="medium")
@@ -607,23 +631,25 @@ with st.container(border=True, key="card_upload_2"):
         r_min, r_max = min_t, max_t
         if len(observed) > 1 and observed.min() < observed.max():
             lo, hi = float(observed.min()), float(observed.max())
+            # keyed by its bounds, so an unrestricted reactor follows the global
+            # window; its own window is shown clipped to the bounds
+            key = f"time_window_{reactor}_{lo!r}_{hi!r}"
+            if clip_window(ranges.get(reactor), lo, hi) is None:
+                ranges.pop(reactor, None)  # outside the global window: no reads
             with reactor_col:
                 r_min, r_max = window_slider(
                     f"Time window for {reactor} (hours)",
-                    f"time_window_{reactor}",
-                    ranges.get(reactor),
+                    key,
+                    clip_window(ranges.get(reactor), lo, hi),
                     lo,
                     hi,
+                    on_change=store_reactor_window,
+                    args=(reactor, key, lo, hi),
                     help=(
                         "Bounded by the global time window. Reads outside are left "
                         "out of the analysis of this reactor."
                     ),
                 )
-            # store only narrowed windows, so a widened global window applies
-            if (r_min, r_max) == (lo, hi):
-                ranges.pop(reactor, None)
-            else:
-                ranges[reactor] = (r_min, r_max)
         lo_t, hi_t = max(min_t, r_min), min(max_t, r_max)
         plot_col.plotly_chart(
             plot_reads(
@@ -987,8 +1013,12 @@ if button_pressed:
 ########################################################################################
 ss = st.session_state
 df_wide = ss.get("df_wide_raw_od_data")
-# sessions saved before df_processed existed: their df_rolling is the base
-df_processed = ss.setdefault("df_processed", ss.get("df_rolling"))
+# sessions saved before df_processed existed: their df_rolling is the base. None
+# counts as missing too: the first (empty) render stores None, and restoring such
+# a session over it keeps that None
+if ss.get("df_processed") is None:
+    ss["df_processed"] = ss.get("df_rolling")
+df_processed = ss["df_processed"]
 if windows is not None and df_processed is not None:
     if ss.get("applied_time_windows") != windows:
         ss["df_rolling"] = apply_time_windows(df_processed, *windows)

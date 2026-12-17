@@ -60,7 +60,6 @@ def test_replacement_dataset_clears_stored_analysis(monkeypatch):
 
 def test_comparative_plots_drop_stale_curves(monkeypatch):
     app = _analysed_app(monkeypatch)
-    curves = app.session_state["analysis_curves"]
     plots = AppTest.from_file(
         str(REPO / "AutoGrowth/3_comparative_plots.py"), default_timeout=60
     )
@@ -70,5 +69,6 @@ def test_comparative_plots_drop_stale_curves(monkeypatch):
     plots.session_state["df_rolling"] = _data(["r1"])
     plots.run()
     assert not plots.exception
+    curves = plots.session_state["analysis_curves"]
     assert {c["reactor"] for c in curves.values()} == {"r1"}
     assert any("r2" in w.value for w in plots.warning)

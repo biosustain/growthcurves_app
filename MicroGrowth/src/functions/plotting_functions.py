@@ -1208,10 +1208,12 @@ def plot_derivative_metric(
     gs = gs or {}
     used_times = gs.get("_used_fit_times")
     if used_times is not None and len(used_times) > 0:
-        diffs = np.abs(t_raw[:, None] - np.asarray(used_times, dtype=float))
-        used_mask = (diffs < 0.01).any(axis=1)
-        t_raw = t_raw[used_mask]
-        y_raw = y_raw[used_mask]
+        # at most half the read spacing, so unselected neighbours stay out
+        used_idx = np.sort(
+            _match_selected_times(t_raw, np.asarray(used_times, dtype=float))
+        )
+        t_raw = t_raw[used_idx]
+        y_raw = y_raw[used_idx]
 
     # Drop non-finite reads; μ = (dN/dt) / N also needs N > 0, as a baseline-
     # corrected OD at or below zero flips its sign or blows it up

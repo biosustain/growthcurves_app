@@ -38,28 +38,23 @@ def render_markdown(fpath: str):
 
 
 def drop_stale_analysis():
-    """Drop stored analysis curves the current data no longer covers.
+    """Bring the stored analysis in line with the current data.
 
     The data can change after an analysis on the Upload Data page (reactors
-    excluded, time windows trimmed, another file uploaded). Removes those curves,
-    their fits and the curve review widgets, and says so. If no curve is left,
-    the stored analysis is cleared so it is run again.
+    excluded, time windows trimmed, processing options changed, another file
+    uploaded). Curves the data no longer covers are removed with their fits;
+    curves whose readings changed are refitted with their own settings, which
+    resets their lasso selection and manual edits. Both are reported and the
+    curve review widgets are reset. If no curve is left, the stored analysis is
+    cleared so it is run again.
     """
     ss = st.session_state
     df, curves = ss.get("df_rolling"), ss.get("analysis_curves")
     if df is None or not curves:
         return
     stale = pipeline.stale_curves(df, curves)
-    if not stale:
-        return
-    reactors = sorted({str(curves[k]["reactor"]) for k in stale})
-    fits = ss.get("analysis_fits") or {}
-    for k in stale:
-        del curves[k]
-        fits.pop(k, None)
-    for k in [k for k in ss if str(k).startswith("an_")]:  # curve review widgets
-        del ss[k]
-    if not curves:
+    changed = pipeline.changed_curves(df, curves)
+    if len(stale) == len(curves):
         for k in ("analysis_curves", "analysis_fits", "analysis_curve"):
             ss.pop(k, None)
         st.info(
@@ -67,9 +62,31 @@ def drop_stale_analysis():
             "again."
         )
         return
-    if ss.get("analysis_curve") not in curves:
-        ss["analysis_curve"] = next(iter(curves))
-    st.warning(
-        f"Removed curves no longer in the uploaded data: {', '.join(reactors)}. "
-        "Run the analysis again to include changes to the data."
-    )
+    if not stale and not changed and all("signature" in c for c in curves.values()):
+        return
+
+    def reactors(ids):
+        return ", ".join(sorted({str(curves[k]["reactor"]) for k in ids}))
+
+    removed, refitted = reactors(stale), reactors(changed)
+    with st.spinner("Refitting curves whose readings changed...", show_time=True):
+        # also stores signatures for curves of sessions saved before them
+        ss["analysis_curves"], ss["analysis_fits"], _, _ = pipeline.refresh(
+            df, curves, ss.get("analysis_fits") or {}, ss["analysis_options"]
+        )
+    if not stale and not changed:
+        return
+    for k in [k for k in ss if str(k).startswith("an_")]:  # curve review widgets
+        del ss[k]
+    if ss.get("analysis_curve") not in ss["analysis_curves"]:
+        ss["analysis_curve"] = next(iter(ss["analysis_curves"]))
+    if stale:
+        st.warning(
+            f"Removed curves no longer in the uploaded data: {removed}. "
+            "Run the analysis again to include changes to the data."
+        )
+    if changed:
+        st.warning(
+            f"Refitted curves whose readings changed since the analysis: {refitted}. "
+            "Their lasso selections and manual edits were reset."
+        )
