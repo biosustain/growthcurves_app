@@ -1,45 +1,79 @@
 import streamlit as st
 
 
-# styles the selected navbar item with green background
+# styles the top navbar: items spread evenly, green active tab
 def green_navbar():
     return st.markdown(
         """
         <style>
-        /* Top navigation - selected/active page */
-        button[data-testid="stPageLink-NavLink"][aria-current="page"] {
+        /* The nav is an rc-overflow list; .rc-overflow-item is the flex child */
+        .rc-overflow-item {
+            flex: 1 !important;
+        }
+
+        [data-testid="stTopNavLink"] {
+            justify-content: center !important;
+        }
+
+        /* Tab labels, 40% larger */
+        [data-testid="stTopNavLink"] span {
+            font-size: 1.4em !important;
+        }
+
+        [data-testid="stTopNavLink"][aria-current="page"] {
             background-color: rgba(76, 175, 80, 0.25) !important;
             color: #2e7d32 !important;
             font-weight: 600 !important;
             border-bottom: 2px solid #66BB6A !important;
         }
 
-        /* Top navigation - hover effect */
-        button[data-testid="stPageLink-NavLink"]:hover {
+        [data-testid="stTopNavLink"]:hover {
             background-color: rgba(76, 175, 80, 0.12) !important;
         }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-        /* Navigation container styling */
-        [data-testid="stSidebarNav"],
-        [data-testid="stNavigation"] {
-            background-color: transparent !important;
+
+# light tint on bordered section containers (st.container(key="card_..."))
+def card_containers():
+    return st.markdown(
+        """
+        <style>
+        [class*="st-key-card_"] {
+            background-color: #F8F9FB;
         }
-
-        /* Alternative selectors for active navigation */
-        ul[role="tablist"] button[aria-selected="true"],
-        div[role="tab"][aria-selected="true"] {
-            background-color: rgba(76, 175, 80, 0.25) !important;
-            color: #2e7d32 !important;
-            font-weight: 600 !important;
-            border-bottom: 2px solid #66BB6A !important;
+        /* Inputs inside a tinted container stay white so they stand out */
+        [class*="st-key-card_"] [data-baseweb="select"] > div,
+        [class*="st-key-card_"] [data-baseweb="input"],
+        [class*="st-key-card_"] [data-baseweb="base-input"],
+        [class*="st-key-card_"] [data-baseweb="textarea"],
+        [class*="st-key-card_"] [data-testid="stNumberInputContainer"],
+        [class*="st-key-card_"] [data-testid="stNumberInputStepDown"],
+        [class*="st-key-card_"] [data-testid="stNumberInputStepUp"],
+        [class*="st-key-card_"] [data-testid="stFileUploaderDropzone"],
+        [class*="st-key-card_"] [data-testid="stSelectbox"] div:has(> input) {
+            background-color: #FFFFFF !important;
         }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-        /* Navigation link active state */
-        a[aria-current="page"],
-        a[data-active="true"] {
-            background-color: rgba(76, 175, 80, 0.25) !important;
-            color: #2e7d32 !important;
-            font-weight: 600 !important;
+
+# large selectbox with a green border, for page-level choices such as the plate
+# (st.container(key="prominent_select_..."))
+def prominent_select():
+    return st.markdown(
+        """
+        <style>
+        [class*="st-key-prominent_select_"] [data-baseweb="select"] > div {
+            min-height: 3rem;
+            font-size: 1.15rem;
+            font-weight: 600;
+            border: 2px solid #66BB6A !important;
+            background-color: #FFFFFF !important;
         }
         </style>
         """,
@@ -99,26 +133,23 @@ def red_buttons():
     )
 
 
-# styles plate status grid tables
-def plate_table_style():
+# makes the Delete plate button as tall as the plate name box beside it
+def plate_title_row_style():
     return st.markdown(
         """
         <style>
-        .plate-wrap { width: 100%; overflow: hidden; }
-        table.plate {
-            width: 100%;
-            table-layout: fixed;
-            border-collapse: collapse;
-            font-size: 18px;
+        .st-key-plate_title_row [data-testid="stHorizontalBlock"] {
+            align-items: stretch;
         }
-        table.plate th, table.plate td {
-            border: 1px solid rgba(49,51,63,0.2);
-            text-align: center;
-            padding: 6px 0;
-            line-height: 1.2;
+        .st-key-plate_title_row [data-testid="stColumn"] > [data-testid="stVerticalBlock"],
+        .st-key-delete_plate,
+        .st-key-delete_plate .stButton,
+        .st-key-delete_plate .stButton > div,
+        .st-key-delete_plate .stTooltipIcon,
+        .st-key-delete_plate .stTooltipHoverTarget,
+        .st-key-delete_plate button {
+            height: 100%;
         }
-        table.plate th { font-weight: 600; }
-        table.plate th.row { width: 2.2rem; }
         </style>
         """,
         unsafe_allow_html=True,

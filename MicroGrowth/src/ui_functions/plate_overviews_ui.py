@@ -1,124 +1,138 @@
 """UI helpers for the Plate Overviews page."""
 
+import plotly.graph_objects as go
 import streamlit as st
+from src.functions.common import session_cache
 from src.functions.plotting_functions import (
+    highlight_wells,
     plot_baseline_by_group,
     plot_replicates_by_sample,
-    plot_rmse_heatmap,
     plot_window_plate,
+    unshare_axes,
+    worst_fit_wells,
 )
+
+# Hover only: no toolbar, no zoom
+HOVER_ONLY = {"displayModeBar": False, "scrollZoom": False}
+
+
+# Figures cached per session, one version per slot, keyed on the plate revision
+# ids (data_processing.mark_changed). A copy is returned, as callers modify it.
+def _replicates_plot(plates: dict):
+    key = tuple((pid, p.get("rev")) for pid, p in plates.items())
+    return go.Figure(
+        session_cache("replicates", key, lambda: plot_replicates_by_sample(plates))
+    )
+
+
+def _blanks_plot(plate_id: str, plate: dict):
+    groups = (plate.get("params") or {}).get("blank_group_assignments") or {}
+    return go.Figure(
+        session_cache(
+            f"blanks::{plate_id}",
+            plate.get("rev"),
+            lambda: plot_baseline_by_group(plate["baseline"], blank_group_map=groups),
+        )
+    )
+
+
+def _plate_fits_plot(plate_id: str, plate: dict):
+    return go.Figure(
+        session_cache(
+            f"fits::{plate_id}", plate.get("rev"), lambda: plot_window_plate(plate)
+        )
+    )
+
+
+def _section_header(title: str, key: str) -> bool:
+    """Section heading with a Share axes toggle in the top right; returns it."""
+    title_col, toggle_col = st.columns([4, 1], vertical_alignment="center")
+    title_col.header(title)
+    with toggle_col.container(horizontal_alignment="right"):
+        return st.toggle(
+            "Share axes",
+            value=True,
+            key=key,
+            help="On: every panel uses the same time and OD scale, so curves can be "
+            "compared directly. Off: each panel is scaled to its own data.",
+        )
+
+
+def _scaled(fig, shared: bool):
+    """The figure as is if axes are shared, else with per-panel axes."""
+    return fig if shared else unshare_axes(fig)
 
 
 @st.fragment
 def ui_replicates(plates: dict):
     """Render a grid of replicate plots by sample."""
-    st.subheader("Sample Replicates Across All Plates")
-    st.caption("View replicates grouped by sample. Hover over points for details.")
-    st.plotly_chart(plot_replicates_by_sample(plates), width="stretch")
-
-
-@st.cache_data(show_spinner=False)
-def _cached_plate_fits_plot(
-    plate_data: dict,
-    sharey: bool = True,
-    log_scale: bool = False,
-    show_fitted_curve: bool = True,
-    show_phase_boundaries: bool = True,
-    show_crosshairs: bool = True,
-    show_od_max_line: bool = True,
-    show_n0_line: bool = True,
-    show_tangent: bool = True,
-):
-    """Cache the expensive plate fits overview plot generation."""
-    return plot_window_plate(
-        plate_data,
-        sharey=sharey,
-        log_scale=log_scale,
-        show_fitted_curve=show_fitted_curve,
-        show_phase_boundaries=show_phase_boundaries,
-        show_crosshairs=show_crosshairs,
-        show_od_max_line=show_od_max_line,
-        show_n0_line=show_n0_line,
-        show_tangent=show_tangent,
-    )
+    with st.container(border=True, key="card_plate_overviews_replicates"):
+        shared = _section_header(
+            "Sample Replicates Across All Plates", "share_axes_replicates"
+        )
+        st.caption(
+            "Replicate curves grouped by sample, one colour per replicate. "
+            "Hover over points to see the plate and well."
+        )
+        st.plotly_chart(
+            _scaled(_replicates_plot(plates), shared),
+            width="stretch",
+            config=HOVER_ONLY,
+        )
 
 
 @st.fragment
 def ui_window_fits_plate_overview(plates: dict):
-    """Render baseline and plate-window fits for a selected plate."""
-    plate_id = st.selectbox("Plate", sorted(plates), key="winfit_plate_overview")
-    st.subheader("Plate Blanks")
-    st.caption(
-        "Group-specific blank baselines. Lines show per-group means; points show each blank well."
-    )
-    plate = plates[plate_id]
-    blank_group_map = (plate.get("params") or {}).get("blank_group_assignments", {})
+    """One section for the selected plate: its blanks and its fits overview."""
+    with st.container(border=True, key="card_plate_overviews_plate"):
+        shared = _section_header("Plate Blanks and Fits", "share_axes_plate")
+        st.subheader("Plate")
+        with st.container(key="prominent_select_plate", width=420):
+            plate_id = st.selectbox(
+                "Plate",
+                sorted(plates),
+                key="winfit_plate_overview",
+                label_visibility="collapsed",
+            )
+        plate = plates[plate_id]
 
-    st.plotly_chart(
-        plot_baseline_by_group(
-            plate["baseline"],
-            blank_group_map=blank_group_map,
+        st.subheader("Blanks")
+        st.caption(
+            "One box per blank group: points are the blank wells, the line is the "
+            "group mean used for baseline correction. Hover over points to see the "
+            "well."
         )
-    )
+        st.plotly_chart(
+            _scaled(_blanks_plot(plate_id, plate), shared),
+            width="stretch",
+            config=HOVER_ONLY,
+        )
 
-    # Header with Options popover
-    header_col, options_col = st.columns([1, 4], vertical_alignment="center")
-    with header_col:
-        st.subheader("Plate Fits Overview")
-    with options_col:
-        with st.popover("Display Options"):
-            col_a, col_b = st.columns(2)
-            with col_a:
-                sharey = st.checkbox("Share Y-axis", value=True, key="sharey_toggle")
-                log_scale = st.checkbox(
-                    "Log Y-axis", value=False, key="log_scale_toggle"
-                )
-                show_fitted_curve = st.checkbox(
-                    "Fitted model curve", value=True, key="po_fitted_curve"
-                )
-                show_phase_boundaries = st.checkbox(
-                    "Phase boundaries", value=True, key="po_phase_boundaries"
-                )
-            with col_b:
-                show_crosshairs = st.checkbox(
-                    "Crosshairs", value=True, key="po_crosshairs"
-                )
-                show_od_max_line = st.checkbox(
-                    "Max OD line", value=True, key="po_od_max_line"
-                )
-                show_n0_line = st.checkbox(
-                    "Baseline OD line", value=True, key="po_n0_line"
-                )
-                show_tangent = st.checkbox("Tangent line", value=True, key="po_tangent")
-            st.image("MicroGrowth/info_plots/annotations.png", width="stretch")
+        ui_plate_fits(plate, plate_id, shared)
 
+
+@st.fragment
+def ui_plate_fits(plate: dict, plate_id: str, shared: bool):
+    """Plate fits overview; its own fragment, so the slider reruns only this."""
+    st.subheader("Fits")
     st.caption(
-        "Growth curve model fits for all wells in the selected plate. "
-        "Hover over points for details."
+        "Model fits for every well. Darker points were used in the fit; the green "
+        "band is the exponential phase. Shaded wells have the poorest fits "
+        "(highest RMSE relative to their OD increase)."
+    )
+    pct = st.slider(
+        "Highlight poorest fits (%)",
+        min_value=0,
+        max_value=100,
+        value=0,
+        format="%d%%",
+        key=f"winfit_pct_highlight_{plate_id}",
+        help=(
+            "Percentage of fitted wells to shade, ranked by fit RMSE divided by the "
+            "well's OD increase. Wells without a fit or without growth are not ranked."
+        ),
     )
     with st.spinner("Creating Plate Fits Overview..."):
-        fig = _cached_plate_fits_plot(
-            plates[plate_id],
-            sharey=sharey,
-            log_scale=log_scale,
-            show_fitted_curve=show_fitted_curve,
-            show_phase_boundaries=show_phase_boundaries,
-            show_crosshairs=show_crosshairs,
-            show_od_max_line=show_od_max_line,
-            show_n0_line=show_n0_line,
-            show_tangent=show_tangent,
-        )
-        st.plotly_chart(fig, width="stretch")
-
-    # Show RMSE heatmap if growth stats are available
-    growth_stats = plate.get("growth_stats", {})
-    if growth_stats:
-        st.subheader("Model Fit Quality (RMSE)")
-        st.plotly_chart(
-            plot_rmse_heatmap(plate),
-            width="stretch",
-        )
-
-
-def render_plate_overviews_page():
-    """Render the full Plate Overviews page UI."""
+        fig = _scaled(_plate_fits_plot(plate_id, plate), shared)
+        fig = highlight_wells(fig, plate, worst_fit_wells(plate, pct))
+    st.plotly_chart(fig, width="stretch", config={"staticPlot": True})

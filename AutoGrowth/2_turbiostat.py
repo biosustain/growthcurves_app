@@ -1,5 +1,4 @@
 import functools
-import inspect
 import itertools
 import time
 from io import BytesIO
@@ -15,7 +14,7 @@ from growthcurves_options import (
 from plots import create_figure_bytes_to_download, plot_growth_data_w_peaks
 from ui_components import page_header_with_help, show_warning_to_upload_data
 
-from growthcurve_app.fit_spline import get_smoothing_range
+from growthcurve_app.analyze import build_fit_kwargs
 from growthcurve_app.turbistat import detect_peaks
 
 
@@ -42,25 +41,8 @@ def reset_metadata():
     st.session_state["turbidostat_meta_upload_name"] = None
 
 
-def _build_turbidostat_fit_kwargs(
-    model_name: str,
-    n_fits: int,
-    window_points: int,
-    spline_s: int,
-    smooth_mode: str,
-) -> dict:
-    """Build model-specific kwargs for growthcurves.fit_model."""
-    fit_kwargs = {}
-    if model_name == "sliding_window":
-        fit_kwargs["n_fits"] = n_fits
-        fit_kwargs["window_points"] = window_points
-    elif model_name == "spline":
-        fit_kwargs["window_points"] = window_points
-        if "smooth" in NON_PARAMETRIC_FIT_PARAMS:
-            fit_kwargs["smooth"] = smooth_mode
-        if "spline_s" in NON_PARAMETRIC_FIT_PARAMS:
-            fit_kwargs["spline_s"] = spline_s
-    return fit_kwargs
+def reset_minimum_peak_height():
+    st.session_state["turbidostat_min_peak_height_input"] = None
 
 
 def _run_model_fitting_on_df_with_peaks_compat(
@@ -68,22 +50,20 @@ def _run_model_fitting_on_df_with_peaks_compat(
     peaks: pd.DataFrame,
     *,
     model_name: str,
-    n_fits: int,
-    spline_s: int,
-    smooth_mode: str,
+    smooth_mode: str | float,
     window_points: int,
+    min_fold: float,
     phase_boundary_method: str | None,
     lag_threshold: float,
     exp_threshold: float,
 ) -> pd.DataFrame:
     """Run segmented fitting with growthcurves kwargs compatible across model APIs."""
     stats_dict = {}
-    fit_kwargs = _build_turbidostat_fit_kwargs(
+    fit_kwargs = build_fit_kwargs(
         model_name=model_name,
-        n_fits=n_fits,
         window_points=window_points,
-        spline_s=spline_s,
         smooth_mode=smooth_mode,
+        min_fold=min_fold,
     )
 
     for col in df.columns:
@@ -91,9 +71,11 @@ def _run_model_fitting_on_df_with_peaks_compat(
         peaks_col = peaks[col] if col in peaks else pd.Series(dtype="object")
         peak_timepoints = [s.index.min(), *peaks_col.dropna().index, s.index.max()]
 
-        for start_seg, end_seg in itertools.pairwise(peak_timepoints):
+        for i, (start_seg, end_seg) in enumerate(itertools.pairwise(peak_timepoints)):
             fit_start = time.time()
-            s_segment = s.loc[start_seg:end_seg]
+            # half-open: the reading at a cut ends the previous interval only
+            after_start = s.index >= start_seg if i == 0 else s.index > start_seg
+            s_segment = s.loc[after_start & (s.index <= end_seg)]
             t_segment = s_segment.index.to_numpy()
             n_segment = s_segment.to_numpy()
             key = (col, f"{start_seg:.2f}-{end_seg:.2f}")
@@ -146,9 +128,6 @@ round_time = st.session_state.get("round_time", 60)
 
 DEFAULT_XLABEL_TPS = st.session_state.get("DEFAULT_XLABEL_TPS", "Timepoints (rounded)")
 DEFAULT_XLABEL_REL = st.session_state.get("DEFAULT_XLABEL_REL", "Elapsed time (hours)")
-NON_PARAMETRIC_FIT_PARAMS = set(
-    inspect.signature(gc.non_parametric.fit_non_parametric).parameters
-)
 ########################################################################################
 # UI
 
@@ -197,8 +176,11 @@ with st.container(border=True):
             key="remove_downward_trending",
         )
 
-    minimum_peak_height = None
-    minimum_distance = int(st.session_state.get("turbiostat_distance", 300))
+    # Automatic peak detection inputs are only persisted across page switches
+    # once an analysis has actually been run (see the save below the
+    # "Run Analysis" gate), so unrun edits don't linger after navigating away.
+    minimum_peak_height = st.session_state.get("turbidostat_min_peak_height")
+    minimum_distance = int(st.session_state.get("turbidostat_min_distance", 100))
     if use_uploaded_peak_times:
         meta_label = (
             turbidostat_meta_name if turbidostat_meta_name else "uploaded_metadata.csv"
@@ -215,8 +197,23 @@ with st.container(border=True):
                 label="Go to Upload Data",
                 icon=":material/upload:",
             )
-        st.markdown("Automatic peak detection options")
-        minimum_peak_height = st.number_input(
+        st.markdown("**Automatic peak detection options:**")
+        st.session_state.setdefault(
+            "turbidostat_min_peak_height_input", minimum_peak_height
+        )
+        distance_col, height_col, reset_col = st.columns(
+            [2, 2, 1], gap="small", vertical_alignment="bottom"
+        )
+        minimum_distance = distance_col.number_input(
+            label=(
+                "Minimum distance between peaks "
+                "(in number of measurement timepoints)"
+            ),
+            min_value=3,
+            value=minimum_distance,
+            step=1,
+        )
+        minimum_peak_height = height_col.number_input(
             label=(
                 "Minimum peak height (in OD units) - used only if no metadata provided."
                 " No value uses adaptive thresholding based on the maximum of an OD "
@@ -225,25 +222,23 @@ with st.container(border=True):
             ),
             min_value=0.0,
             value=None,
+            key="turbidostat_min_peak_height_input",
         )
-        minimum_distance = st.number_input(
-            label=(
-                "Minimum distance between peaks "
-                "(in number of measurement timepoints)"
-            ),
-            min_value=3,
-            value=300,
-            step=1,
-            key="turbiostat_distance",
+        reset_col.button(
+            "Reset peak height to automatic",
+            on_click=reset_minimum_peak_height,
+            help="Clear the minimum peak height to use adaptive thresholding.",
         )
 
-smoothing_range = get_smoothing_range(len(df_rolling))
 
 with st.container(border=True):
     st.header("Step 2. Configure and Run Analysis")
     analysis_options = render_upload_style_analysis_options(
-        s_min=smoothing_range.s_min, s_max=smoothing_range.s_max
+        # intervals between dilutions only grow in example ~1.3-1.8 fold
+        min_fold_default=st.session_state.get("turbidostat_min_fold", 1.1),
     )
+    # remember the value when navigating to other pages
+    st.session_state["turbidostat_min_fold"] = analysis_options["min_fold"]
     render_parameter_calculation_table_upload_style(analysis_options)
     run_analysis = st.button("Run Analysis", type="primary", width="stretch")
 
@@ -264,6 +259,11 @@ if not run_analysis:
     st.stop()
 
 st.session_state["show_error"] = False
+
+# Persist automatic peak detection inputs now that the analysis has run, so
+# they're restored when the user navigates away and back to this page.
+st.session_state["turbidostat_min_peak_height"] = minimum_peak_height
+st.session_state["turbidostat_min_distance"] = minimum_distance
 
 if turbidostat_meta_bytes is not None:
     df_meta = pd.read_csv(
@@ -381,13 +381,11 @@ if remove_downward_trending:
     )
 
 selected_model = analysis_options["selected_model"]
-spline_smoothing_value = analysis_options["spline_smoothing_value"]
-fits_sliding_window = analysis_options["n_fits"]
 window_points = analysis_options["window_points"]
 phase_boundary_method = analysis_options["phase_boundary_method"]
 lag_cutoff = analysis_options["lag_cutoff"]
 exp_cutoff = analysis_options["exp_cutoff"]
-smooth_mode = analysis_options.get("smooth_mode", "slow")
+smooth_mode = analysis_options.get("smooth_mode", "auto")
 
 # views for plotting to allow for elapsed time option
 xlabel = DEFAULT_XLABEL_REL
@@ -401,10 +399,9 @@ with st.spinner(text="Fitting curves...", show_time=True):
         df_rolling,
         peaks,
         model_name=selected_model,
-        n_fits=fits_sliding_window,
-        spline_s=spline_smoothing_value,
         smooth_mode=smooth_mode,
         window_points=window_points,
+        min_fold=analysis_options["min_fold"],
         phase_boundary_method=phase_boundary_method,
         exp_threshold=exp_cutoff,
         lag_threshold=lag_cutoff,

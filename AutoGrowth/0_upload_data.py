@@ -2,10 +2,13 @@ import growthcurves as gc
 import pandas as pd
 import streamlit as st
 from process_data import (
+    DEFAULT_OD_ADJUSTMENT_WINDOW,
     REQUIRED_COLUMNS,
     REQUIRED_COLUMNS_NAME_MAP,
+    apply_linear_adjustments,
     process_chibio_data,
     process_od_pioreactor,
+    read_od_adjustment_table,
 )
 from ui_components import page_header_with_help
 
@@ -39,6 +42,10 @@ def callback_clear_raw_data():
     st.session_state["df_raw_od_data"] = None
     st.session_state["df_wide_raw_od_data"] = None
     st.session_state["df_wide_raw_od_data_filtered"] = None
+    st.session_state["df_rolling"] = None
+    st.session_state.pop("df_rolling_turbidostat", None)
+    st.session_state.pop("select_data_original_df_rolling", None)
+    st.session_state.pop("is_df_rolling_adjusted", None)
     st.session_state["masked"] = None
     st.session_state["upload_processing_summary_msg"] = None
     # reset time windows axis and data
@@ -48,52 +55,9 @@ def callback_clear_raw_data():
         del st.session_state["max_date"]
 
 
-def apply_linear_adjustments(
-    df_rolling: pd.DataFrame, adjustment_table: pd.DataFrame
-) -> tuple[pd.DataFrame, list[str]]:
-    required_columns = {"reactor", "od"}
-    missing_columns = required_columns - set(adjustment_table.columns)
-    if missing_columns:
-        raise KeyError(
-            "Adjustment table is missing columns: "
-            f"{', '.join(sorted(missing_columns))}.",
-        )
-
-    warnings = []
-    adjusted = df_rolling.copy()
-    table = adjustment_table.loc[:, ["reactor", "od"]].dropna(subset=["reactor"])
-
-    for reactor, group in table.groupby("reactor", sort=False):
-        if reactor not in adjusted.columns:
-            warnings.append(f"Reactor '{reactor}' not found in df_rolling columns.")
-            continue
-        od_values = group["od"].dropna().tolist()
-        if len(od_values) < 2:
-            warnings.append(
-                f"Reactor '{reactor}' has fewer than two OD values in adjustment table."
-            )
-            continue
-
-        target_start = od_values[0]
-        target_end = od_values[-1]
-        series = adjusted[reactor].dropna()
-        if series.empty:
-            warnings.append(f"Reactor '{reactor}' has no data in df_rolling.")
-            continue
-
-        original_start = series.iloc[0]
-        original_end = series.iloc[-1]
-        if original_end == original_start:
-            warnings.append(
-                f"Reactor '{reactor}' has identical start and end values in df_rolling."
-            )
-            continue
-
-        slope = (target_end - target_start) / (original_end - original_start)
-        intercept = target_start - slope * original_start
-        adjusted[reactor] = adjusted[reactor] * slope + intercept
-
-    return adjusted, warnings
+def clear_saved_od_adjustment():
+    st.session_state.pop("df_od_adjustment", None)
+    st.session_state.pop("od_adjustment_upload_name", None)
 
 
 # region: UI components for upload page
@@ -210,7 +174,7 @@ with st.container(border=True):
         with st.popover("See an Example", width="stretch"):
             st.markdown("**OD Calibration Table**")
             st.markdown(
-                "- CSV file with columns `reactor` and `od`.\n"
+                "- CSV/TXT (`,` or `;`) or Excel file with columns `reactor` and `od`.\n"
                 "- Used to adjust OD readings by reactor based on calibration data."
             )
             st.divider()
@@ -230,22 +194,38 @@ with st.container(border=True):
                 type="primary",
                 width="stretch",
             )
-        # file uploading
-        _file_name = st.session_state.get("od_adjustment_upload_name")
-        if _file_name is not None:
-            st.info(f"File previously uploaded: {_file_name}")
         od_adjustment_upload = st.file_uploader(
             "OD adjustment table",
-            type=["csv", "txt"],
+            type=["csv", "txt", "xlsx", "xls"],
             key="upload_page_od_adjustment_table",
+            on_change=clear_saved_od_adjustment,
         )
+        df_adjustments = st.session_state.get("df_od_adjustment")
+        od_adjustment_read_failed = False
+        if od_adjustment_upload is not None and df_adjustments is None:
+            try:
+                df_adjustments = read_od_adjustment_table(od_adjustment_upload)
+            except Exception as exc:
+                od_adjustment_read_failed = True
+                st.error(f"Could not read the OD adjustment table. {exc}")
+            else:
+                st.session_state["df_od_adjustment"] = df_adjustments
+                st.session_state["od_adjustment_upload_name"] = (
+                    od_adjustment_upload.name
+                )
+        if od_adjustment_upload is None and df_adjustments is not None:
+            name = st.session_state.get(
+                "od_adjustment_upload_name", "OD adjustment table"
+            )
+            st.info(f"Using saved calibration table: {name}")
+            st.button("Remove saved OD calibration", on_click=clear_saved_od_adjustment)
     with optional_upload_cols[1]:
         st.markdown("**Turbidostat Metadata** (for PioReactor datasets only)")
         # help message
         with st.popover("See an Example", width="stretch"):
             st.markdown("**Turbidostat Metadata**")
             st.markdown("""
-                If provided, peaks are not autodetected. Only available for 
+                If provided, peaks are not autodetected. Only available for
                 PioReactor datasets.
 
                 - CSV file with columns `timestamp_localtime`, `pioreactor_unit`,
@@ -306,11 +286,7 @@ with st.container(border=True):
                 "Select column with event description",
                 key="turbidostat_message_col",
             )
-    # Save bytes and file name to session state for later processing
-    if od_adjustment_upload is not None:
-        # (st.session_state["od_adjustment_upload_bytes"]
-        #  = od_adjustment_upload.getvalue())
-        st.session_state["od_adjustment_upload_name"] = od_adjustment_upload.name
+    # Save dilution metadata for the Turbidostat page
     if turbidostat_meta_upload is not None:
         # file is only processed in 2_turbidostat.py
         st.session_state["turbidostat_meta_upload_bytes"] = (
@@ -412,6 +388,14 @@ with st.container(border=True):
                 ),
             )
         with filter_columns[1]:
+            apply_smoothing = st.checkbox(
+                "Apply rolling median smoothing",
+                value=False,
+                disabled=True,
+                help=(
+                    "Rolling median smoothing is disabled; aggregation and optional filling still apply."
+                ),
+            )
             quantile_max = st.slider(
                 "Max quantile for maximum removal",
                 0.9,
@@ -422,26 +406,39 @@ with st.container(border=True):
             iqr_range_value = st.slider(
                 "IQR factor for outlier removal",
                 1.0,
-                3.0,
+                5.0,
                 st.session_state.get("iqr_range_value", 1.5),
                 step=0.1,
                 help="Used when outlier method is IQR. Multiplier of the IQR.",
             )
-            rolling_window = st.slider(
-                "Rolling window (of timepoints) for IQR outlier removal",
+            _rw_fallback = st.session_state.get("rolling_window", 21)
+            rolling_window_smoothing = st.slider(
+                "Rolling window (timepoints) for data smoothing",
+                5,
+                141,
+                st.session_state.get("rolling_window_smoothing", _rw_fallback),
+                step=2,
+                disabled=not apply_smoothing,
+                help="Rolling median window size for OD data smoothing.",
+            )
+            rolling_window_iqr = st.slider(
+                "Rolling window (timepoints) for IQR outlier removal",
                 11,
-                61,
-                st.session_state.get("rolling_window", 21),
+                141,
+                st.session_state.get("rolling_window_iqr", _rw_fallback),
                 step=2,
                 help="Used when outlier method is IQR.",
             )
             ecod_factor = st.slider(
                 "ECOD factor for outlier removal",
                 0.5,
-                8.0,
+                12.0,
                 st.session_state.get("ecod_factor", 4.0),
                 step=0.1,
-                help="Used when outlier method is ECOD. Anomaly detection sensitivity.",
+                help=(
+                    "Used when outlier method is ECOD. Lower values are more "
+                    "sensitive; higher values are less sensitive."
+                ),
             )
 
         st.divider()
@@ -456,14 +453,18 @@ with st.container(border=True):
             [4, 2, 2], gap="large", vertical_alignment="bottom"
         )
         with rounding_columns[0]:
+            # Older session snapshots allowed rounding intervals below 5 seconds.
+            st.session_state["round_time"] = max(
+                5, st.session_state.get("round_time", 5)
+            )
             round_time = st.slider(
                 "Round time to nearest second (defining timesteps). "
                 "Used to align timeseries "
                 "with slight time offsets.",
-                1,
+                5,
                 300,
                 st.session_state.get("round_time", 5),
-                step=1,
+                step=5,
                 help=(
                     "Rounding helps pivot the data to wide format from the "
                     "long format. If you have multiple measurements for the same "
@@ -504,6 +505,30 @@ with st.container(border=True):
                     "outliers and therefore the default."
                 ),
             )
+        aggregate_high_frequency_raw_data = st.checkbox(
+            "Aggregate raw OD data when sampled below every 15 seconds (PioReactor)",
+            value=st.session_state.get("aggregate_high_frequency_raw_data", False),
+            disabled=reactor_type != "PioReactor",
+            help=(
+                "If enabled, PioReactor raw OD data sampled faster than every 15 "
+                "seconds is aggregated to 15-second time bins before processing."
+            ),
+        )
+        st.divider()
+        od_adjustment_window = st.number_input(
+            "OD calibration points per endpoint",
+            min_value=1,
+            value=st.session_state.get(
+                "od_adjustment_window", DEFAULT_OD_ADJUSTMENT_WINDOW
+            ),
+            step=1,
+            help=(
+                "The medians of the first and last windows match the target ODs. "
+                "Short curves use smaller, non-overlapping windows. A one-point "
+                "window anchors the first and last available readings directly. "
+                "With larger windows, individual endpoints can differ from the targets."
+            ),
+        )
         st.divider()
         button_pressed = st.form_submit_button(
             "Apply options to uploaded data", type="primary", width="stretch"
@@ -514,7 +539,6 @@ with st.container(border=True):
 # remember form values for next time page is opened
 st.session_state["keep_core_data"] = keep_core_data
 st.session_state["custom_id"] = custom_id
-# st.session_state["reactors_selected"] = reactors_selected # moved to button pressed section
 st.session_state["remove_negative"] = remove_negative
 st.session_state["negative_handling"] = negative_handling
 st.session_state["fill_na"] = fill_na
@@ -522,7 +546,9 @@ st.session_state["remove_max"] = remove_max
 st.session_state["outlier_method"] = outlier_method
 st.session_state["quantile_max"] = quantile_max
 st.session_state["iqr_range_value"] = iqr_range_value
-st.session_state["rolling_window"] = rolling_window
+st.session_state["apply_smoothing"] = apply_smoothing
+st.session_state["rolling_window_smoothing"] = rolling_window_smoothing
+st.session_state["rolling_window_iqr"] = rolling_window_iqr
 st.session_state["ecod_factor"] = ecod_factor
 st.session_state["round_time"] = round_time
 st.session_state["aggregate_duplicated_rounded_timepoint"] = (
@@ -531,6 +557,10 @@ st.session_state["aggregate_duplicated_rounded_timepoint"] = (
 st.session_state["aggregate_duplicated_rounded_timepoint_method"] = (
     aggregate_duplicated_rounded_timepoint_method
 )
+st.session_state["aggregate_high_frequency_raw_data"] = (
+    aggregate_high_frequency_raw_data
+)
+st.session_state["od_adjustment_window"] = od_adjustment_window
 
 # region: Process files
 ########################################################################################
@@ -574,7 +604,10 @@ if file:
             other_type = "PioReactor"
             other_required = REQUIRED_COLUMNS[other_type]
             wrong_type_hint = (
-                f" The files look like **{other_type}** input — did you select the wrong reactor type?"
+                (
+                    f" The files look like **{other_type}** input — "
+                    "did you select the wrong reactor type?"
+                )
                 if not any(column not in columns for column in other_required)
                 else ""
             )
@@ -583,7 +616,8 @@ if file:
                 for name, missing, _ in missing_files
             )
             st.error(
-                f"One or more uploaded files are missing required columns for **{reactor_type}**. "
+                "One or more uploaded files are missing required columns for "
+                f"**{reactor_type}**. "
                 f"{details}." + wrong_type_hint
             )
             st.stop()
@@ -608,13 +642,17 @@ if file:
             other_type = "Chi.Bio"
             other_required = REQUIRED_COLUMNS[other_type]
             wrong_type_hint = (
-                f" The file looks like **{other_type}** input — did you select the wrong reactor type?"
+                (
+                    f" The file looks like **{other_type}** input — "
+                    "did you select the wrong reactor type?"
+                )
                 if columns
                 and not any(column not in columns for column in other_required)
                 else ""
             )
             st.error(
-                f"The uploaded file is missing required columns for **{reactor_type}**: "
+                "The uploaded file is missing required columns for "
+                f"**{reactor_type}**: "
                 f"{', '.join((f'`{col}`' for col in missing))}." + wrong_type_hint
             )
             st.stop()
@@ -626,6 +664,7 @@ if file:
             keep_core_data=keep_core_data,
             aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
             aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
+            aggregate_high_frequency_raw_data=aggregate_high_frequency_raw_data,
         )
 
     rerun = st.session_state.get("df_raw_od_data") is None
@@ -638,6 +677,9 @@ if file:
 
 ### Apply option from form #############################################################
 if button_pressed:
+    if od_adjustment_read_failed:
+        st.stop()
+
     # Keep only reactors selected for analysis
     if not reactors_selected:
         st.warning("No reactors selected. Select at least one reactor to continue.")
@@ -700,7 +742,7 @@ if button_pressed:
         kwargs_iqr = {
             "method": "iqr",
             "factor": iqr_range_value,
-            "window_size": rolling_window,
+            "window_size": rolling_window_iqr,
         }
         kwargs = (
             kwargs_iqr
@@ -781,7 +823,7 @@ if button_pressed:
     st.session_state["masked"] = masked
     st.session_state["df_wide_raw_od_data_filtered"] = df_wide_raw_od_data_filtered
 
-    # now only apply NA filling for rolling median data?
+    # Fill missing values for the processed-data view when requested.
     if fill_na:
         mask_na = df_wide_raw_od_data_filtered.isna()
         msg += f"- Filling {mask_na.sum().sum():,d} missing OD readings.\n"
@@ -789,28 +831,34 @@ if button_pressed:
         # ! should I visualize the values differently?
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.ffill().bfill()
 
-    df_rolling = (
-        df_wide_raw_od_data_filtered.rolling(
-            rolling_window,
-            min_periods=min_periods,
-            center=True,
+    if apply_smoothing:
+        df_rolling = (
+            df_wide_raw_od_data_filtered.rolling(
+                rolling_window_smoothing,
+                min_periods=min_periods,
+                center=True,
+            )
+            .median()
+            .sort_index()
         )
-        .median()
-        .sort_index()
-    )
+        msg += (
+            f"- Applied rolling median smoothing (window={rolling_window_smoothing}).\n"
+        )
+    else:
+        df_rolling = df_wide_raw_od_data_filtered.sort_index()
+        msg += "- Smoothing disabled; using filtered data directly.\n"
 
-    # ? Should it not be possible to be run twice in a single session?
-    if od_adjustment_upload is not None:
+    if df_adjustments is not None:
         if st.session_state.get("is_df_rolling_adjusted"):
             st.warning(
                 "OD adjustments have already been applied. "
                 "Re-applying will overwrite previous adjustments."
             )
-        df_adjustments = pd.read_csv(od_adjustment_upload).convert_dtypes()
         try:
             df_rolling, adjustment_warnings = apply_linear_adjustments(
-                df_rolling, df_adjustments
+                df_rolling, df_adjustments, endpoint_window=od_adjustment_window
             )
+            msg += f"- OD calibration uses up to {od_adjustment_window} points per endpoint.\n"
         except KeyError as e:
             error_text = str(e.args[0]) if e.args else str(e)
             st.error(
@@ -818,12 +866,8 @@ if button_pressed:
                 f"{error_text}"
             )
             st.stop()
-        st.session_state["is_df_rolling_adjusted"] = True
-        st.session_state["df_rolling"] = df_rolling
-        st.session_state["df_od_adjustment"] = df_adjustments
-        msg += "- Applied OD adjustments based on uploaded adjustment table.\n"
         if adjustment_warnings:
-            msg += "- OD adjustments applied with the following warnings:\n"
+            msg += "- OD calibration warnings:\n"
         for warning in adjustment_warnings:
             st.warning(warning)
             msg += f"    - {warning}\n"
@@ -842,9 +886,14 @@ if button_pressed:
         st.error(f"Unknown reactor type: {reactor_type}")
         st.stop()
 
+    # Retain the shared session key for downstream pages and saved sessions.
     st.session_state["df_rolling"] = df_rolling
+    st.session_state["is_df_rolling_adjusted"] = df_adjustments is not None
 
-    st.session_state["rolling_window"] = int(rolling_window)
+    st.session_state.pop("select_data_original_df_rolling", None)
+
+    st.session_state["rolling_window_smoothing"] = int(rolling_window_smoothing)
+    st.session_state["rolling_window_iqr"] = int(rolling_window_iqr)
 
     st.session_state["upload_processing_summary_msg"] = msg
     st.write("### Data processing summary:")
@@ -868,7 +917,11 @@ if st.session_state.get("debug_mode", False):
                 "filter_by_iqr_range": st.session_state.get("filter_by_iqr_range"),
                 "quantile_max": st.session_state.get("quantile_max"),
                 "iqr_range_value": st.session_state.get("iqr_range_value"),
-                "rolling_window": st.session_state.get("rolling_window"),
+                "apply_smoothing": st.session_state.get("apply_smoothing"),
+                "rolling_window_smoothing": st.session_state.get(
+                    "rolling_window_smoothing"
+                ),
+                "rolling_window_iqr": st.session_state.get("rolling_window_iqr"),
                 "round_time": st.session_state.get("round_time"),
                 "time_ranges": st.session_state.get("time_ranges"),
                 "update_zero_timepoint": st.session_state.get("update_zero_timepoint"),
@@ -892,7 +945,7 @@ if st.session_state.get("debug_mode", False):
             )
         if st.session_state.get("df_rolling") is not None:
             st.write(
-                "Rolling OD data:",
+                "Processed OD data:",
                 st.session_state["df_rolling"],
             )
         if st.session_state.get("df_od_adjustment") is not None:
