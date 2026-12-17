@@ -721,7 +721,17 @@ def review_and_results(df: pd.DataFrame):
                             ("tangent", "Tangent line at max growth", False),
                             ("fitted_model", "Fitted model curve", True),
                             ("dndt_plot", "dN/dt plot", False),
-                            ("mu_plot", "Specific growth rate (μ) plot", False),
+                            # shown by default for batch curves (μ over time)
+                            (
+                                "mu_plot",
+                                "Specific growth rate (μ) plot",
+                                dilutions is None,
+                            ),
+                            (
+                                "od_in_derivative",
+                                "OD on a second axis of dN/dt and μ",
+                                True,
+                            ),
                         ]
                     }
                     show["window_h"] = st.number_input(
@@ -922,6 +932,7 @@ def _plots(cid, well, t, y, log_scale, show):
                     gs=gs,
                     mu_method=mu_method,
                     window_h=show["window_h"],
+                    show_od=show["od_in_derivative"],
                 ),
                 width="stretch",
             )
@@ -973,7 +984,12 @@ if df_rolling is None:
     show_warning_to_upload_data()
     st.stop()
 
-_keep("analysis_dilution_mode", "analysis_detection_k")
+_keep(
+    "analysis_dilution_mode",
+    "analysis_detection_k",
+    "analysis_skip_first",
+    "analysis_skip_last",
+)
 
 with st.container(border=True, key="card_analysis_1"):
     st.header("Step 1. Configure and Run Analysis")
@@ -1021,6 +1037,27 @@ with st.container(border=True, key="card_analysis_1"):
             ),
         )
 
+    if mode != "none":
+        skip_first_col, skip_last_col = st.columns(2)
+        skip_first_col.checkbox(
+            "Skip the first window of each reactor",
+            key="analysis_skip_first",
+            help=(
+                "Leave out the reads before the first dilution, e.g. the batch phase "
+                "before the turbidostat starts. Like deleting the window in Step 2; "
+                "a reactor's only window is kept."
+            ),
+        )
+        skip_last_col.checkbox(
+            "Skip the last window of each reactor",
+            key="analysis_skip_last",
+            help=(
+                "Leave out the reads after the last dilution, e.g. an unfinished "
+                "window at the end of the run. Like deleting the window in Step 2; "
+                "a reactor's only window is kept."
+            ),
+        )
+
     st.divider()
     st.subheader("Set curve analysis parameters")
     saved = ss.setdefault("analysis_saved_options", {})
@@ -1044,6 +1081,18 @@ with st.container(border=True, key="card_analysis_1"):
 
 if run:
     dilutions = _dilutions(mode, df_rolling)
+    first, last = ss.get("analysis_skip_first"), ss.get("analysis_skip_last")
+    if dilutions is not None and (first or last):
+        dilutions = {
+            str(r): pipeline.skip_segments(
+                pipeline.reactor_series(df_rolling, r).index.to_numpy(float),
+                dilutions.get(str(r), ()),
+                first=bool(first),
+                last=bool(last),
+            )
+            for r in df_rolling.columns
+            if pipeline.reactor_series(df_rolling, r).size >= 2
+        }
     with st.spinner("Fitting curves...", show_time=True):
         curves, fits = pipeline.analyse(df_rolling, options, dilutions)
     _clear_curve_widgets()

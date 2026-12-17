@@ -228,3 +228,21 @@ def test_numeric_reactor_names_find_their_column(monkeypatch):
     trimmed.loc[t > 10, 1] = np.nan
     _, _, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
     assert dropped == [] and refitted == [pipeline.curve_id("1", 0.0, 20.0)]
+
+
+def test_skip_segments_leaves_out_the_first_and_last_window():
+    t = np.arange(0, 10.01, 0.5)
+    drops = [(3.0, 4.0), (6.0, 6.5)]
+    assert pipeline.segments(t, drops) == [(0.0, 3.0), (4.0, 6.0), (6.5, 10.0)]
+    first = pipeline.skip_segments(t, drops, first=True)
+    assert pipeline.segments(t, first) == [(4.0, 6.0), (6.5, 10.0)]
+    last = pipeline.skip_segments(t, drops, last=True)
+    assert pipeline.segments(t, last) == [(0.0, 3.0), (4.0, 6.0)]
+    both = pipeline.skip_segments(t, drops, first=True, last=True)
+    assert pipeline.segments(t, both) == [(4.0, 6.0)]
+    # the only remaining window is kept
+    assert pipeline.segments(t, pipeline.skip_segments(t, [], first=True)) == [
+        (0.0, 10.0)
+    ]
+    one = pipeline.skip_segments(t, [(3.0, 4.0)], first=True, last=True)
+    assert pipeline.segments(t, one) == [(4.0, 10.0)]

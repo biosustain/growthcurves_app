@@ -109,6 +109,22 @@ def segments(t: np.ndarray, drops=()) -> list[tuple[float, float]]:
     return list(zip(bounds[::2], bounds[1::2], strict=True))
 
 
+def skip_segments(
+    t: np.ndarray, drops=(), *, first: bool = False, last: bool = False
+) -> list[tuple[float, float]]:
+    """Drops that also leave out the first and/or last segment of time points t,
+    like deleting those windows: the reads join the trimmed start or end of the
+    run. The only remaining segment is never left out."""
+    drops = clean_drops(drops)
+    segs = segments(t, drops)
+    if first and len(segs) > 1:
+        drops.append((float(t[0]), segs[0][1]))
+        segs = segs[1:]
+    if last and len(segs) > 1:
+        drops.append((segs[-1][0], float(t[-1])))
+    return clean_drops(drops)
+
+
 def reactor_column(df: pd.DataFrame, reactor):
     """Column label of ``reactor`` in ``df``, or None. Curves store reactors as
     ``str``, while column labels keep their type (e.g. ``int`` reactor names)."""

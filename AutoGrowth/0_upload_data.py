@@ -1,6 +1,5 @@
 import numbers
 
-import growthcurves as gc
 import pandas as pd
 import streamlit as st
 from plots import plot_reads
@@ -9,6 +8,7 @@ from process_data import (
     REQUIRED_COLUMNS,
     REQUIRED_COLUMNS_NAME_MAP,
     apply_linear_adjustments,
+    detect_outliers_column,
     process_chibio_data,
     process_od_pioreactor,
     read_od_adjustment_table,
@@ -457,9 +457,9 @@ with st.container(border=True, key="card_upload_2"):
             step=0.01,
         )
         _outlier_options = ["None", "IQR", "ECOD"]
-        _outlier_default = st.session_state.get("outlier_method", "None")
+        _outlier_default = st.session_state.get("outlier_method", "IQR")
         if _outlier_default not in _outlier_options:
-            _outlier_default = "None"
+            _outlier_default = "IQR"
         method_col, param1_col, param2_col = st.columns(3, vertical_alignment="bottom")
         outlier_method = method_col.selectbox(
             "Outlier detection method",
@@ -898,8 +898,7 @@ if button_pressed:
         with st.spinner(f"Applying {outlier_method} outlier removal..."):
             if outlier_method == "ECOD" and _has_missing:
                 mask_outliers = df_wide_raw_od_data_filtered.apply(
-                    gc.preprocessing.detect_outliers,
-                    raw=False,
+                    detect_outliers_column,
                     **kwargs_iqr,
                 ).astype(bool)
                 masked = masked | mask_outliers
@@ -913,8 +912,7 @@ if button_pressed:
                     df_wide_raw_od_data_filtered.ffill().bfill()
                 )
             mask_outliers = df_wide_raw_od_data_filtered.apply(
-                gc.preprocessing.detect_outliers,
-                raw=False,
+                detect_outliers_column,
                 **kwargs,
             ).astype(bool)
             n_out = mask_outliers.sum().sum()

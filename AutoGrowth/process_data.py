@@ -40,6 +40,30 @@ COLUMN_TYPES_PIO: dict = {
 }
 
 
+def fitting_iqr_window(n_reads: int, window_size: int) -> int:
+    """IQR window (odd) for a series of n_reads: window_size, or the largest odd
+    window growthcurves' IQR detection can use on that few reads (it needs
+    n_reads >= 1.5 * window - 1). 0 when the series is too short."""
+    window_size = int(window_size) | 1
+    k = min(window_size // 2, n_reads // 3)
+    return 2 * k + 1 if k >= 1 else 0
+
+
+def detect_outliers_column(s: pd.Series, **kwargs) -> pd.Series:
+    """Outlier mask of one reactor (``growthcurves.preprocessing.detect_outliers``);
+    the IQR window is shortened for short series, none flagged if too short."""
+    import growthcurves as gc
+
+    if kwargs.get("method") == "iqr":
+        w = fitting_iqr_window(len(s), kwargs["window_size"])
+        if w == 0:
+            return pd.Series(False, index=s.index)
+        kwargs = {**kwargs, "window_size": w}
+    return pd.Series(
+        gc.preprocessing.detect_outliers(s.to_numpy(float), **kwargs), index=s.index
+    ).astype(bool)
+
+
 def apply_linear_adjustments(
     df_rolling: pd.DataFrame,
     adjustment_table: pd.DataFrame,
