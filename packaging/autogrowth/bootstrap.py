@@ -64,9 +64,9 @@ def check():
     import streamlit
     import webview
     import xlrd
+    from growthcurves_options import INFO_PLOTS_DIR
 
     import growthcurve_app.analyze
-    from growthcurves_options import INFO_PLOTS_DIR
 
     # Help assets are read from disk at runtime; build.py must copy each of them.
     assets = [Path("AutoGrowth") / name for name in ("VERSION", "logo.svg")]

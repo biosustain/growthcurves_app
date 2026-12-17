@@ -9,9 +9,10 @@ from check_fit_plots import (
     INFO_POINTS,
     style_info_axes,
 )
+from plotly.subplots import make_subplots
+
 from growthcurve_app.analyze import match_selected_times
 from growthcurve_app.pipeline import curve_series, segments
-from plotly.subplots import make_subplots
 
 REMOVED_POINTS = "#F2A7A7"  # mild red: reads left out of every fit
 UMAX_MARKER = dict(size=10, color=INFO_ACCENT, line=dict(color="white", width=2))
