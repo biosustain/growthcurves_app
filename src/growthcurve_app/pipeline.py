@@ -50,7 +50,7 @@ def dilutions_from_events(
     ).dt.total_seconds() / 3600
     out = {}
     for reactor, h in hours.groupby(events[reactor_col]):
-        col = next((c for c in df.columns if str(c) == str(reactor)), None)
+        col = reactor_column(df, reactor)
         s = df[col] if col is not None else pd.Series(dtype=float)
         out[str(reactor)] = dil.locate(s, h.tolist())
     return out
@@ -89,12 +89,15 @@ def segments(t: np.ndarray, drops=()) -> list[tuple[float, float]]:
     """(start, end) of each segment of time points t: from the start (or a drop's
     end) to the next drop's peak (or the last time point). Drops outside the
     reads are ignored. A drop over the first (last) read trims the start (end) of
-    the run: its reads belong to no segment."""
+    the run: its reads belong to no segment. A drop over all reads leaves no
+    segment."""
     t0, t1 = float(t[0]), float(t[-1])
     bounds, last = [t0], t1
     for p, e in clean_drops(drops):
-        if e <= t0 or p >= t1 or (p <= t0 and e >= t1):
+        if e <= t0 or p >= t1:
             continue
+        if p <= t0 and e >= t1:
+            return []
         if p <= t0:
             bounds[0] = e
         elif e >= t1:
@@ -106,9 +109,17 @@ def segments(t: np.ndarray, drops=()) -> list[tuple[float, float]]:
     return list(zip(bounds[::2], bounds[1::2], strict=True))
 
 
-def reactor_series(df: pd.DataFrame, reactor: str) -> pd.Series:
-    """One reactor's readings."""
-    return df[reactor].dropna()
+def reactor_column(df: pd.DataFrame, reactor):
+    """Column label of ``reactor`` in ``df``, or None. Curves store reactors as
+    ``str``, while column labels keep their type (e.g. ``int`` reactor names)."""
+    if reactor in df.columns:
+        return reactor
+    return next((c for c in df.columns if str(c) == str(reactor)), None)
+
+
+def reactor_series(df: pd.DataFrame, reactor) -> pd.Series:
+    """One reactor's readings (``reactor`` matched to the columns as text)."""
+    return df[reactor_column(df, reactor)].dropna()
 
 
 def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
@@ -122,7 +133,7 @@ def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
 
 def curve_reads(df: pd.DataFrame, curve: dict) -> pd.Series | None:
     """Readings of a stored curve in ``df``, or None if its reactor is gone."""
-    if curve["reactor"] not in df.columns:
+    if reactor_column(df, curve["reactor"]) is None:
         return None
     return curve_series(
         reactor_series(df, curve["reactor"]), curve["start"], curve["end"]

@@ -204,3 +204,27 @@ def test_signatures_survive_a_csv_round_trip_and_old_sessions_get_one(monkeypatc
     assert pipeline.changed_curves(df, old) == []
     new, _, _, refitted = pipeline.refresh(df, old, fits, {})
     assert refitted == [] and all(c["signature"] for c in new.values())
+
+
+def test_a_drop_over_all_reads_leaves_no_segment():
+    t = np.linspace(0, 10, 11)
+    assert pipeline.segments(t, [(-1.0, 11.0)]) == []
+    assert pipeline.segments(t, [(0.0, 10.0)]) == []
+    # later drops do not bring a segment back
+    assert pipeline.segments(t, [(0.0, 10.0), (4.0, 5.0)]) == []
+
+
+def test_numeric_reactor_names_find_their_column(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({1: np.linspace(0.1, 1, 41), 2: np.ones(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {})
+    assert {c["reactor"] for c in curves.values()} == {"1", "2"}
+    assert pipeline.stale_curves(df, curves) == []
+    assert pipeline.changed_curves(df, curves) == []
+    assert pipeline.reactor_series(df, "1").equals(df[1])
+
+    trimmed = df.copy()
+    trimmed.loc[t > 10, 1] = np.nan
+    _, _, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
+    assert dropped == [] and refitted == [pipeline.curve_id("1", 0.0, 20.0)]
