@@ -109,6 +109,24 @@ def segments(t: np.ndarray, drops=()) -> list[tuple[float, float]]:
     return list(zip(bounds[::2], bounds[1::2], strict=True))
 
 
+def widen_drops(t: np.ndarray, drops=(), n: int = 0) -> list[tuple[float, float]]:
+    """Drops widened by n reads of time points t on each side: the peak moves to
+    the n-th read before it, the end to the n-th read after it, so reads right
+    next to a dilution (pump, mixing) are left out of the segments."""
+    drops = clean_drops(drops)
+    if n <= 0 or not len(t):
+        return drops
+    t = np.asarray(t, dtype=float)
+    out = []
+    for p, e in drops:
+        i = int(np.searchsorted(t, p, side="right")) - 1  # last read at or before p
+        j = int(np.searchsorted(t, e, side="left"))  # first read at or after e
+        new_p = float(t[max(i - n, 0)]) if i >= 0 else p
+        new_e = float(t[min(j + n, len(t) - 1)]) if j < len(t) else e
+        out.append((min(new_p, p), max(new_e, e)))
+    return clean_drops(out)
+
+
 def skip_segments(
     t: np.ndarray, drops=(), *, first: bool = False, last: bool = False
 ) -> list[tuple[float, float]]:

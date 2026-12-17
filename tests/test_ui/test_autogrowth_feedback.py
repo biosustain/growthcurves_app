@@ -118,3 +118,23 @@ def test_h_iqr_window_shrinks_for_short_series(monkeypatch):
     mask = detect_outliers_column(y, method="iqr", window_size=21, factor=1.5)
     assert mask.tolist() == [False] * 12 + [True] + [False] * 3
     assert not detect_outliers_column(y[:2], method="iqr", window_size=21).any()
+
+
+def test_g_margin_leaves_out_reads_around_each_dilution(monkeypatch):
+    app = _page(monkeypatch, _turbidostat_df())
+    app.pills(key="analysis_dilution_mode").set_value("auto").run()
+    margin = app.number_input(key="analysis_drop_margin")
+    assert margin.value == 3
+    margin.set_value(0).run()
+    _run(app)
+    plain = app.session_state["analysis_dilutions"]["r1"]
+    margin.set_value(3).run()
+    _run(app)
+    wide = app.session_state["analysis_dilutions"]["r1"]
+    assert len(wide) == len(plain)
+    step = 2 / 60  # read spacing
+    for (p0, e0), (p1, e1) in zip(plain, wide, strict=True):
+        if p0 > 0:
+            assert abs((p0 - p1) - 3 * step) < 1e-6
+        if e0 < 11.9:
+            assert abs((e1 - e0) - 3 * step) < 1e-6

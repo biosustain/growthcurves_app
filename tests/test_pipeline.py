@@ -246,3 +246,20 @@ def test_skip_segments_leaves_out_the_first_and_last_window():
     ]
     one = pipeline.skip_segments(t, [(3.0, 4.0)], first=True, last=True)
     assert pipeline.segments(t, one) == [(4.0, 10.0)]
+
+
+def test_widen_drops_leaves_out_reads_next_to_each_dilution():
+    t = np.arange(0, 10.01, 0.5)
+    assert pipeline.widen_drops(t, [(3.0, 4.0)], 0) == [(3.0, 4.0)]
+    assert pipeline.widen_drops(t, [(3.0, 4.0)], 2) == [(2.0, 5.0)]
+    # clamped to the reads, overlapping drops merge, drops between reads widen
+    assert pipeline.widen_drops(t, [(0.5, 1.0), (9.0, 9.5)], 3) == [
+        (0.0, 2.5),
+        (7.5, 10.0),
+    ]
+    assert pipeline.widen_drops(t, [(3.0, 4.0), (5.5, 6.0)], 2) == [(2.0, 7.0)]
+    assert pipeline.widen_drops(t, [(3.2, 3.7)], 1) == [(2.5, 4.5)]
+    assert pipeline.segments(t, pipeline.widen_drops(t, [(3.0, 4.0)], 1)) == [
+        (0.0, 2.5),
+        (4.5, 10.0),
+    ]

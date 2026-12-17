@@ -572,6 +572,24 @@ def _dilutions(mode: str, df: pd.DataFrame) -> dict | None:
     return cuts
 
 
+def _adjust_dilutions(df: pd.DataFrame, dilutions: dict) -> dict:
+    """Drops widened by the margin of Step 1, then the first / last window left
+    out if chosen."""
+    margin = int(ss.get("analysis_drop_margin", 0) or 0)
+    first, last = bool(ss.get("analysis_skip_first")), bool(
+        ss.get("analysis_skip_last")
+    )
+    out = {}
+    for r in df.columns:
+        t = pipeline.reactor_series(df, r).index.to_numpy(float)
+        drops = pipeline.widen_drops(t, dilutions.get(str(r), ()), margin)
+        if t.size >= 2 and (first or last):
+            drops = pipeline.skip_segments(t, drops, first=first, last=last)
+        if drops or str(r) in dilutions:
+            out[str(r)] = drops
+    return out
+
+
 # --- review ----------------------------------------------------------------------------
 @st.fragment
 def review_and_results(df: pd.DataFrame):
@@ -989,6 +1007,7 @@ _keep(
     "analysis_detection_k",
     "analysis_skip_first",
     "analysis_skip_last",
+    "analysis_drop_margin",
 )
 
 with st.container(border=True, key="card_analysis_1"):
@@ -1038,6 +1057,19 @@ with st.container(border=True, key="card_analysis_1"):
         )
 
     if mode != "none":
+        ss.setdefault("analysis_drop_margin", 3)
+        st.number_input(
+            "Reads left out before and after each dilution",
+            min_value=0,
+            max_value=50,
+            step=1,
+            key="analysis_drop_margin",
+            help=(
+                "Widens each dilution by this many reads on both sides, so reads "
+                "disturbed by pumping and mixing are left out of the windows. 0 "
+                "leaves out only the reads where OD falls."
+            ),
+        )
         skip_first_col, skip_last_col = st.columns(2)
         skip_first_col.checkbox(
             "Skip the first window of each reactor",
@@ -1081,18 +1113,8 @@ with st.container(border=True, key="card_analysis_1"):
 
 if run:
     dilutions = _dilutions(mode, df_rolling)
-    first, last = ss.get("analysis_skip_first"), ss.get("analysis_skip_last")
-    if dilutions is not None and (first or last):
-        dilutions = {
-            str(r): pipeline.skip_segments(
-                pipeline.reactor_series(df_rolling, r).index.to_numpy(float),
-                dilutions.get(str(r), ()),
-                first=bool(first),
-                last=bool(last),
-            )
-            for r in df_rolling.columns
-            if pipeline.reactor_series(df_rolling, r).size >= 2
-        }
+    if dilutions is not None:
+        dilutions = _adjust_dilutions(df_rolling, dilutions)
     with st.spinner("Fitting curves...", show_time=True):
         curves, fits = pipeline.analyse(df_rolling, options, dilutions)
     _clear_curve_widgets()
