@@ -231,3 +231,51 @@ def test_j_settings_apply_to_all_windows_of_a_reactor(monkeypatch):
     assert all(curves[k]["params"].get("min_od_increase") == 0.015 for k in own)
     assert all("min_od_increase" not in curves[k]["params"] for k in other)
     assert all(app.session_state[f"an_min_od_increase__{k}"] == 0.015 for k in own)
+
+
+def test_n_settings_preset_sets_both_pages(monkeypatch):
+    monkeypatch.chdir(REPO)
+    preset = json.dumps(
+        {
+            "format": "autogrowth-settings",
+            "version": 1,
+            "settings": {
+                "opt_outlier_method": "ECOD",
+                "outlier_method": "ECOD",
+                "batch_min_fold": 1.3,
+                "analysis_dilution_mode": "auto",
+                "analysis_drop_margin": 5,
+            },
+        }
+    ).encode()
+
+    class Upload:
+        def getvalue(self):
+            return preset
+
+    t = np.linspace(0, 20, 241)
+    index = pd.date_range(START, periods=241, freq="300s")
+    wide = pd.DataFrame({"r1": _logistic(t)}, index=index)
+    app = AppTest.from_file(str(REPO / "AutoGrowth/app.py"), default_timeout=60)
+    app.session_state["df_raw_od_data"] = wide.reset_index()
+    app.session_state["df_wide_raw_od_data"] = wide
+    app.session_state["start_time"] = START
+    app.session_state["reactor_type"] = "PioReactor"
+    app.run()
+    from growthcurve_app import settings_preset
+
+    applied, _ = settings_preset.load(app.session_state, Upload().getvalue())
+    assert len(applied) == 5
+    app.run()
+    assert not app.exception
+    method = next(s for s in app.selectbox if s.label == "Outlier detection method")
+    assert method.value == "ECOD"
+
+    app.switch_page("1_growth_analysis.py")
+    app.session_state["df_rolling"] = pd.DataFrame({"r1": _logistic(t)}, index=t)
+    app.run()
+    assert not app.exception
+    assert app.pills(key="analysis_dilution_mode").value == "auto"
+    assert app.number_input(key="analysis_drop_margin").value == 5
+    assert app.number_input(key="batch_min_fold").value == 1.3
+    assert not [w for w in app.warning if "Session State" in str(w.value)]

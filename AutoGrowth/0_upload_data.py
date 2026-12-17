@@ -20,6 +20,7 @@ from ui_components import page_header_with_help
 
 import growthcurve_app
 from growthcurve_app.session_state import render_restore_session_state_ui
+from growthcurve_app.settings_preset import render_settings_preset_ui
 
 custom_id = st.session_state["custom_id"]
 df_raw_od_data = st.session_state["df_raw_od_data"]
@@ -247,6 +248,7 @@ def clear_saved_od_adjustment():
 ########################################################################################
 # Session State Restore
 render_restore_session_state_ui()
+render_settings_preset_ui(st.session_state.get("custom_id") or "autogrowth")
 
 ########################################################################################
 # Step 1: Upload the OD data file and the optional metadata files
