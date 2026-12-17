@@ -209,3 +209,25 @@ def test_k_sessions_saved_before_are_not_calibrated_twice(monkeypatch):
     pd.testing.assert_series_equal(
         df, calibrated["r1"].loc[df.index], check_names=False
     )
+
+
+def test_j_settings_apply_to_all_windows_of_a_reactor(monkeypatch):
+    app = _page(monkeypatch, _turbidostat_df())
+    app.pills(key="analysis_dilution_mode").set_value("auto").run()
+    _run(app)
+    curves = app.session_state["analysis_curves"]
+    cid = app.session_state["analysis_curve"]
+    reactor = curves[cid]["reactor"]
+    app.number_input(key=f"an_min_od_increase__{cid}").set_value(0.015).run()
+    next(
+        b for b in app.button if b.label == "Re-analyse all windows of this reactor"
+    ).click().run()
+    assert not app.exception
+
+    curves = app.session_state["analysis_curves"]
+    own = [k for k, c in curves.items() if c["reactor"] == reactor]
+    other = [k for k, c in curves.items() if c["reactor"] != reactor]
+    assert len(own) > 1 and other
+    assert all(curves[k]["params"].get("min_od_increase") == 0.015 for k in own)
+    assert all("min_od_increase" not in curves[k]["params"] for k in other)
+    assert all(app.session_state[f"an_min_od_increase__{k}"] == 0.015 for k in own)

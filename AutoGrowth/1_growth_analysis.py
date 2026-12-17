@@ -223,6 +223,20 @@ def _on_reanalyse(cid):
     _refit(cid, t, y, _params(cid), used)
 
 
+def _on_reanalyse_reactor(cid):
+    """Re-analyse every window of the curve's reactor with the popover values
+    of this curve (each keeps its lasso selection)."""
+    params = _params(cid)
+    reactor = ss["analysis_curves"][cid]["reactor"]
+    for k, c in list(ss["analysis_curves"].items()):
+        if c["reactor"] != reactor:
+            continue
+        if k != cid:
+            _reset_refit_inputs(k, params)
+        t, y, used = _fit_data(k)
+        _refit(k, t, y, params, used)
+
+
 def _on_defaults(cid):
     _reset_refit_inputs(cid, ss["analysis_options"])
     t, y = _curve_data(cid)
@@ -871,6 +885,19 @@ def _review_controls(cid: str, t: np.ndarray, y: np.ndarray):
             on_click=_on_defaults,
             args=(cid,),
         )
+        if ss["analysis_dilutions"] is not None:
+            st.button(
+                "Re-analyse all windows of this reactor",
+                width="stretch",
+                key=_key("reanalyse_reactor", cid),
+                on_click=_on_reanalyse_reactor,
+                args=(cid,),
+                help=(
+                    "Use these settings (e.g. the window size) for every window of "
+                    "the reactor. Lasso selections are kept; phase and max OD edits "
+                    "are reset."
+                ),
+            )
     if ss["analysis_dilutions"] is not None:
         reactor = ss["analysis_curves"][cid]["reactor"]
         col3.button(
