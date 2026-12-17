@@ -119,6 +119,20 @@ def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
     return s[lower & (t <= end)]
 
 
+def stale_curves(df: pd.DataFrame, curves: dict[str, dict]) -> list[str]:
+    """Ids of the curves ``df`` no longer covers: their reactor is not a column
+    of ``df``, or it has no readings in the curve's segment, e.g. after a reactor
+    was excluded, the time windows trimmed or another file uploaded."""
+
+    def covered(c: dict) -> bool:
+        if c["reactor"] not in df.columns:
+            return False
+        t = reactor_series(df, c["reactor"]).index
+        return bool(((t >= c["start"]) & (t <= c["end"])).any())
+
+    return [k for k, c in curves.items() if not covered(c)]
+
+
 def curve_id(reactor: str, start: float, end: float) -> str:
     """Identity of a curve: its reactor and full-precision boundaries, so moving a
     boundary by a few seconds gives a new id. Use ``segment_label`` for display."""

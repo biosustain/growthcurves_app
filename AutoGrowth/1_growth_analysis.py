@@ -28,7 +28,11 @@ from growthcurves_options import (
     render_upload_style_analysis_options,
 )
 from plots import plot_dilution_overview
-from ui_components import page_header_with_help, show_warning_to_upload_data
+from ui_components import (
+    drop_stale_analysis,
+    page_header_with_help,
+    show_warning_to_upload_data,
+)
 
 from growthcurve_app import analyze, pipeline
 
@@ -1041,4 +1045,7 @@ if run:
 if ss.get("analysis_curves") is None:
     st.stop()
 ss.setdefault("analysis_fits", {})
+drop_stale_analysis()
+if ss.get("analysis_curves") is None:
+    st.stop()
 review_and_results(df_rolling)

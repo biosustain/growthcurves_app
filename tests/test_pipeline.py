@@ -125,3 +125,14 @@ def test_rekey_restores_ids_of_sessions_saved_with_rounded_ids():
     curves, fits = pipeline.rekey({"R1 | 0.00-3.00": c}, {"R1 | 0.00-3.00": None})
     cid = pipeline.curve_id("R1", 0.0, 3.003)
     assert curves == {cid: c} and fits == {cid: None}
+
+
+def test_stale_curves_are_those_the_data_no_longer_covers():
+    t = np.linspace(0, 10, 11)
+    df = pd.DataFrame({"r1": np.ones(11), "r2": np.ones(11)}, index=t)
+    curves = {
+        "kept": {"reactor": "r1", "start": 0.0, "end": 10.0},
+        "excluded": {"reactor": "r3", "start": 0.0, "end": 10.0},
+        "trimmed": {"reactor": "r2", "start": 12.0, "end": 20.0},
+    }
+    assert pipeline.stale_curves(df, curves) == ["excluded", "trimmed"]

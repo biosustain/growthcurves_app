@@ -10,7 +10,11 @@ one row per reactor × segment when the reactors were split at their dilutions.
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from ui_components import page_header_with_help, show_warning_to_upload_data
+from ui_components import (
+    drop_stale_analysis,
+    page_header_with_help,
+    show_warning_to_upload_data,
+)
 
 from growthcurve_app import pipeline
 
@@ -56,6 +60,7 @@ PLOT_TYPES = ["bar", "box", "violin", "strip"]
 page_header_with_help("Comparative Plots", COMPARATIVE_HELP)
 
 # ── Session state guard ──────────────────────────────────────────────────────
+drop_stale_analysis()
 curves = st.session_state.get("analysis_curves")
 
 if not curves:
