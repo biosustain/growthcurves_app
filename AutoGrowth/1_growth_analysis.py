@@ -52,6 +52,7 @@ QC_DEFAULTS = {
         min_od_increase=0.5,
         min_growth_rate=0.01,
         min_fold=1.5,
+        min_window_hours=0.0,
     ),
     "dilutions": dict(
         min_data_points=10,
@@ -59,6 +60,8 @@ QC_DEFAULTS = {
         min_od_increase=0.02,
         min_growth_rate=0.01,
         min_fold=1.1,
+        # dense turbidostat reads: a few-minute window follows the noise
+        min_window_hours=0.5,
     ),
 }
 QC_WIDGET_KEYS = [f"batch_{k}" for k in QC_DEFAULTS["batch"]]
@@ -78,6 +81,10 @@ REFIT_INPUTS = {
     ),
     "min_data_points": ("Min data points", dict(min_value=1, step=1)),
     "window_points": ("Min. window size (points)", dict(min_value=3, step=1)),
+    "min_window_hours": (
+        "Min. window duration (hours)",
+        dict(min_value=0.0, step=0.05, format="%.2f"),
+    ),
     "smooth_mode": (
         "Spline smoothing (0 = automatic)",
         dict(min_value=0.0, step=0.1, format="%g"),
@@ -162,14 +169,18 @@ def _params(cid: str) -> dict:
 
 def _refit_inputs() -> list[str]:
     """REFIT_INPUTS that apply to the model: the method parameter only for its own."""
-    method = {"sliding_window": "window_points", "spline": "smooth_mode"}
-    own = method.get(ss["analysis_options"]["selected_model"])
-    return [n for n in REFIT_INPUTS if n not in method.values() or n == own]
+    method = {
+        "sliding_window": ("window_points", "min_window_hours"),
+        "spline": ("smooth_mode",),
+    }
+    own = method.get(ss["analysis_options"]["selected_model"], ())
+    specific = {n for names in method.values() for n in names}
+    return [n for n in REFIT_INPUTS if n not in specific or n in own]
 
 
 def _reset_refit_inputs(cid: str, params: dict):
     for name in _refit_inputs():
-        v = params[name]
+        v = params.get(name, 0.0)  # min_window_hours: absent in older sessions
         if name == "smooth_mode":
             v = analyze.smooth_to_number(v)
         ss[_key(name, cid)] = int(v) if name in INT_PARAMS else float(v)
@@ -790,6 +801,13 @@ def review_and_results(df: pd.DataFrame):
                 st.container(border=True).error(f"**No Growth:** {reason}")
             else:
                 st.container(border=True).success("**Growth Detected**")
+                if stats.get("umax_window_at_edge"):
+                    st.warning(
+                        "The μmax window touches the start or end of the curve: "
+                        "check it, e.g. leave out more reads around the dilutions "
+                        "or set a longer minimum window duration.",
+                        icon=":material/warning:",
+                    )
         with tables_col:
             stats_col, params_col = st.columns(2)
             with stats_col.popover(
@@ -1131,6 +1149,7 @@ with st.container(border=True, key="card_analysis_1"):
         min_growth_rate_default=defaults["min_growth_rate"],
         min_fold_default=defaults["min_fold"],
         default_smooth=analyze.smooth_to_number(defaults.get("smooth_mode", "auto")),
+        default_window_hours=defaults.get("min_window_hours", 0.0),
     )
     saved[_mode()] = {
         k: options[k] for k in [*QC_DEFAULTS["batch"], "window_points", "smooth_mode"]

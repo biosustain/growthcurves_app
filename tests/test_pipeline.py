@@ -263,3 +263,51 @@ def test_widen_drops_leaves_out_reads_next_to_each_dilution():
         (0.0, 2.5),
         (4.5, 10.0),
     ]
+
+
+def test_window_points_span_the_minimum_window_duration():
+    dense = np.arange(0, 3, 30 / 3600)  # a read every 30 s
+    sparse = np.arange(0, 20, 5 / 60)  # every 5 min
+    opts = {"window_points": 5}
+    assert pipeline.window_points_for(dense, opts) == 5
+    assert pipeline.window_points_for(dense, {**opts, "min_window_hours": 0.5}) == 61
+    assert pipeline.window_points_for(sparse, {**opts, "min_window_hours": 0.25}) == 5
+    assert pipeline.window_points_for(sparse, {**opts, "min_window_hours": 0.5}) == 7
+    assert pipeline.window_points_for(dense[:20], {**opts, "min_window_hours": 1}) == 20
+
+
+def test_min_window_hours_keeps_mu_max_off_short_noise_bursts():
+    rng = np.random.default_rng(3)
+    t = np.arange(0, 2.5, 30 / 3600)
+    y = 0.05 * np.exp(0.3 * t) * (1 + 0.02 * rng.standard_normal(t.size))
+    opts = dict(
+        selected_model="sliding_window",
+        lag_cutoff=0.15,
+        exp_cutoff=0.15,
+        phase_boundary_method="threshold",
+        window_points=5,
+        min_data_points=10,
+        min_signal_to_noise=0.0,
+        min_od_increase=0.0,
+        min_growth_rate=0.0,
+        min_fold=1.0,
+    )
+    _, short = pipeline.fit_curve(t, y, opts)
+    _, long = pipeline.fit_curve(t, y, {**opts, "min_window_hours": 0.5})
+    assert long["window_points"] == 61
+    assert abs(long["mu_max"] - 0.3) < abs(short["mu_max"] - 0.3)
+    assert abs(long["mu_max"] - 0.3) < 0.1
+
+
+def test_umax_window_at_the_edge_is_flagged():
+    t = np.arange(0, 2.01, 0.1)
+    sw = {"model_name": "sliding_window"}
+    assert pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": 1.0, "fit_t_max": 2.0})
+    assert pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": 0.0, "fit_t_max": 0.5})
+    assert not pipeline.umax_window_at_edge(
+        t, {**sw, "fit_t_min": 0.5, "fit_t_max": 1.5}
+    )
+    assert not pipeline.umax_window_at_edge(
+        t, {"model_name": "spline", "fit_t_min": 0.0, "fit_t_max": 2.0}
+    )
+    assert not pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": None})

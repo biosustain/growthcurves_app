@@ -267,6 +267,20 @@ def rekey(
 
 
 # --- fitting --------------------------------------------------------------------
+def window_points_for(t: np.ndarray, options: dict) -> int:
+    """Minimum sliding-window size in reads: ``window_points``, raised so the
+    window spans at least ``min_window_hours`` at the curve's median read
+    spacing (dense reads, e.g. every 30 s, otherwise give windows of a few
+    minutes that follow the noise). At most the number of reads."""
+    n = int(options["window_points"])
+    hours = float(options.get("min_window_hours") or 0)
+    if hours > 0 and len(t) > 1:
+        dt = float(np.median(np.diff(np.asarray(t, dtype=float))))
+        if dt > 0:
+            n = max(n, int(np.ceil(hours / dt - 1e-9)) + 1)
+    return max(1, min(n, len(t)))
+
+
 def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None, dict]:
     """Fit one curve and apply the no-growth checks.
 
@@ -274,6 +288,7 @@ def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None,
     """
     t_start = time.time()
     model = options["selected_model"]
+    window_points = window_points_for(t, options)
     fit, stats = gc.fit_model(
         t=t,
         N=y,
@@ -283,7 +298,7 @@ def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None,
         phase_boundary_method=options["phase_boundary_method"],
         **build_fit_kwargs(
             model_name=model,
-            window_points=options["window_points"],
+            window_points=window_points,
             smooth_mode=options.get("smooth_mode", "auto"),
             min_fold=options.get("min_fold", 1.5),
         ),
@@ -301,7 +316,23 @@ def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None,
         fit, stats = None, no_growth_stats(check.get("reason", "No growth detected"))
     stats["elapsed_time"] = time.time() - t_start
     stats["model_name"] = model
+    if model == "sliding_window":
+        stats["window_points"] = window_points  # used, after min_window_hours
+    stats["umax_window_at_edge"] = umax_window_at_edge(t, stats)
     return fit, stats
+
+
+def umax_window_at_edge(t: np.ndarray, stats: dict) -> bool:
+    """Whether the window of the sliding-window μmax starts or ends within two
+    reads of the first or last read of the curve. Such a μmax may come from the edge of a drop
+    (or from cut-off growth) rather than from the curve: worth a look."""
+    lo, hi = stats.get("fit_t_min"), stats.get("fit_t_max")
+    if stats.get("model_name") != "sliding_window" or len(t) < 2:
+        return False
+    if lo is None or hi is None or not (np.isfinite(lo) and np.isfinite(hi)):
+        return False
+    tol = 2 * float(np.median(np.diff(np.asarray(t, dtype=float))))
+    return bool(lo <= float(t[0]) + tol or hi >= float(t[-1]) - tol)
 
 
 def no_growth_stats(reason: str) -> dict:
@@ -414,6 +445,7 @@ def params_table(curves: dict[str, dict], options: dict) -> pd.DataFrame:
         "min_signal_to_noise",
         "min_data_points",
         "window_points",
+        "min_window_hours",
         "smooth_mode",
     ]
     rows = []
