@@ -598,12 +598,24 @@ with st.container(border=True, key="card_upload_2"):
     with rounding_columns[0]:
         # Older session snapshots allowed rounding intervals below 5 seconds.
         st.session_state["round_time"] = max(5, st.session_state.get("round_time", 5))
+        exact_timestamps = st.checkbox(
+            "Keep exact timestamps (no rounding)",
+            key=option_key(
+                "exact_timestamps", st.session_state.get("exact_timestamps", False)
+            ),
+            help=(
+                "Each reactor keeps its own read times and no reads are merged. "
+                "The filters then work on each reactor's own reads. Forward/"
+                "backward filling only fills reads removed by the filters."
+            ),
+        )
         round_time = st.number_input(
             "Round time (s)",
             min_value=5,
             max_value=300,
             key=option_key("round_time", st.session_state["round_time"]),
             step=5,
+            disabled=exact_timestamps,
             help=(
                 "Round time to the nearest multiple of this many seconds (defining "
                 "the timesteps), to align time series with slight time offsets. "
@@ -760,6 +772,7 @@ st.session_state["iqr_range_value"] = iqr_range_value
 st.session_state["rolling_window_iqr"] = rolling_window_iqr
 st.session_state["ecod_factor"] = ecod_factor
 st.session_state["round_time"] = round_time
+st.session_state["exact_timestamps"] = exact_timestamps
 st.session_state["aggregate_duplicated_rounded_timepoint"] = (
     aggregate_duplicated_rounded_timepoint
 )
@@ -838,6 +851,7 @@ if file and (new_upload or button_pressed):
             files=file,
             round_time=round_time,
             keep_core_data=keep_core_data,
+            exact_timestamps=exact_timestamps,
         )
     elif reactor_type == "PioReactor":
         try:
@@ -876,6 +890,7 @@ if file and (new_upload or button_pressed):
             aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
             aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
             aggregate_high_frequency_raw_data=aggregate_high_frequency_raw_data,
+            exact_timestamps=exact_timestamps,
         )
 
     st.session_state["df_raw_od_data"] = df_raw_od_data
@@ -928,7 +943,7 @@ if button_pressed:
         )
         masked = masked | mask_extreme_values
 
-    if outlier_method == "ECOD":
+    if outlier_method == "ECOD" and not exact_timestamps:
         mask_na = df_wide_raw_od_data_filtered.isna()
         if not fill_na and mask_na.sum().sum() > 0:
             st.error(
@@ -953,7 +968,11 @@ if button_pressed:
             if outlier_method == "IQR"
             else {"method": "ecod", "factor": ecod_factor}
         )
-        _has_missing = df_wide_raw_od_data_filtered.isna().sum().sum() > 0
+        # with exact timestamps each reactor is filtered on its own reads only
+        kwargs["own_reads"] = kwargs_iqr["own_reads"] = exact_timestamps
+        _has_missing = (
+            not exact_timestamps and df_wide_raw_od_data_filtered.isna().sum().sum() > 0
+        )
         if _has_missing and outlier_method == "ECOD":
             st.toast(
                 "Missing values found: removing IQR outliers and filling gaps "
@@ -1006,7 +1025,18 @@ if button_pressed:
         # Replace negatives with NaN,
         # then compute centered rolling mean over non-missing values
         temp = df_wide_raw_od_data_filtered.mask(mask_negative)
-        rolling_mean = temp.rolling(window=window, min_periods=1, center=True).mean()
+        if exact_timestamps:  # over each reactor's own reads
+            rolling_mean = temp.apply(
+                lambda c: c.dropna()
+                .rolling(window=window, min_periods=1, center=True)
+                .mean()
+                .reindex(c.index)
+                .interpolate(limit_area="inside")
+            )
+        else:
+            rolling_mean = temp.rolling(
+                window=window, min_periods=1, center=True
+            ).mean()
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
             mask_negative, rolling_mean
         )
@@ -1026,10 +1056,16 @@ if button_pressed:
     # Fill missing values for the processed-data view when requested.
     if fill_na:
         mask_na = df_wide_raw_od_data_filtered.isna()
+        if exact_timestamps:  # missing reads: removed by the filters
+            mask_na &= df_wide_raw_od_data.notna()
         msg += f"- Filling {mask_na.sum().sum():,d} missing OD readings.\n"
         msg += f"   - in detail: {mask_na.sum().to_dict()}\n"
         # ! should I visualize the values differently?
-        df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.ffill().bfill()
+        filled = df_wide_raw_od_data_filtered.ffill().bfill()
+        if exact_timestamps:
+            # fill only the reactor's own read times, not the other reactors'
+            filled = filled.where(df_wide_raw_od_data.notna())
+        df_wide_raw_od_data_filtered = filled
 
     df_rolling = df_wide_raw_od_data_filtered.sort_index()
 

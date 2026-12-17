@@ -49,11 +49,19 @@ def fitting_iqr_window(n_reads: int, window_size: int) -> int:
     return 2 * k + 1 if k >= 1 else 0
 
 
-def detect_outliers_column(s: pd.Series, **kwargs) -> pd.Series:
+def detect_outliers_column(
+    s: pd.Series, *, own_reads: bool = False, **kwargs
+) -> pd.Series:
     """Outlier mask of one reactor (``growthcurves.preprocessing.detect_outliers``);
-    the IQR window is shortened for short series, none flagged if too short."""
+    the IQR window is shortened for short series, none flagged if too short.
+    With own_reads, only the reactor's reads count (missing values dropped first),
+    as needed with exact timestamps, where each reactor has reads at other times."""
     import growthcurves as gc
 
+    if own_reads:
+        reads = s.dropna()
+        mask = detect_outliers_column(reads, **kwargs) if len(reads) else reads
+        return mask.reindex(s.index, fill_value=False).astype(bool)
     if kwargs.get("method") == "iqr":
         w = fitting_iqr_window(len(s), kwargs["window_size"])
         if w == 0:
@@ -241,8 +249,14 @@ def read_od_adjustment_table(file) -> pd.DataFrame:
     return pd.read_csv(file, sep=delimiter).convert_dtypes()
 
 
-def read_pioreactor_csv(file: str, round_time: int = 60):
-    """Read raw OD data from a PioReactor export CSV file and round timestamps."""
+def round_timestamps(ts: pd.Series, round_time: int, exact: bool = False) -> pd.Series:
+    """Timestamps rounded to round_time seconds, or unchanged if exact."""
+    return ts.copy() if exact else ts.dt.round(f"{round_time}s")
+
+
+def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
+    """Read raw OD data from a PioReactor export CSV file and round timestamps
+    (kept as they are if exact)."""
     df_raw_od_data = pd.read_csv(file, converters=COLUMN_TYPES_PIO).convert_dtypes()
 
     # ! add check that required columns are in data and have correct dtypes (pandera)
@@ -254,24 +268,27 @@ def read_pioreactor_csv(file: str, round_time: int = 60):
     df_raw_od_data.insert(
         0,
         "timestamp_rounded",
-        df_raw_od_data["timestamp_localtime"].dt.round(
-            f"{round_time}s",
-        ),
+        round_timestamps(df_raw_od_data["timestamp_localtime"], round_time, exact),
     )
     return df_raw_od_data, msg
 
 
-def read_chibio_csv(files: list[Path], round_time: int = 60) -> pd.DataFrame:
+def read_chibio_csv(
+    files: list[Path], round_time: int = 60, exact: bool = False
+) -> pd.DataFrame:
     dfs = []
     for file in files:
         df = pd.read_csv(file)
         df["reactor"] = file.name
         dfs.append(df)
     df = pd.concat(dfs, ignore_index=True)
-    # elapsed time in seconds is rounded
-    df["elapsed_time_in_seconds"] = (
-        df["exp_time"] / round_time
-    ).dropna().round().astype(int) * round_time
+    # elapsed time in seconds is rounded (kept as it is if exact)
+    if exact:
+        df["elapsed_time_in_seconds"] = df["exp_time"].astype(float)
+    else:
+        df["elapsed_time_in_seconds"] = (
+            df["exp_time"] / round_time
+        ).dropna().round().astype(int) * round_time
     msg = f"- Loaded {df.shape[0]:,d} rows " f"and {df.shape[1]:,d} columns.\n"
     return df, msg
 
@@ -293,8 +310,9 @@ def process_chibio_data(
     files: list[Path],
     round_time: int = 60,
     keep_core_data: bool = True,
+    exact_timestamps: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    df, msg = read_chibio_csv(files, round_time)
+    df, msg = read_chibio_csv(files, round_time, exact=exact_timestamps)
     df, N_dropped = drop_na_pioreactor_raw_od_data(
         df, subset=REQUIRED_COLUMNS["Chi.Bio"]
     )
@@ -323,6 +341,7 @@ def process_od_pioreactor(
     aggregate_duplicated_rounded_timepoint_method: str = "mean",
     aggregate_high_frequency_raw_data: bool = False,
     min_raw_sampling_interval_seconds: int = 15,
+    exact_timestamps: bool = False,
 ):
     """Process raw OD data from a PioReactor export CSV file and return both the
     raw and wide formats of the data, along with a summary message and a boolean
@@ -360,7 +379,9 @@ def process_od_pioreactor(
         The processed raw OD data, the processed wide OD data, a summary message of
         the processing steps.
     """
-    df_raw_od_data, msg = read_pioreactor_csv(file, round_time)
+    df_raw_od_data, msg = read_pioreactor_csv(file, round_time, exact=exact_timestamps)
+    if exact_timestamps:
+        msg += "- Kept the exact timestamps (no rounding).\n"
     if aggregate_high_frequency_raw_data:
         n_before = df_raw_od_data.shape[0]
         df_raw_od_data, was_aggregated, median_interval_seconds = (
@@ -371,9 +392,9 @@ def process_od_pioreactor(
             )
         )
         if was_aggregated:
-            df_raw_od_data["timestamp_rounded"] = df_raw_od_data[
-                "timestamp_localtime"
-            ].dt.round(f"{round_time}s")
+            df_raw_od_data["timestamp_rounded"] = round_timestamps(
+                df_raw_od_data["timestamp_localtime"], round_time, exact_timestamps
+            )
             n_after = df_raw_od_data.shape[0]
             msg += (
                 "- Aggregated high-frequency raw OD data sampled every "

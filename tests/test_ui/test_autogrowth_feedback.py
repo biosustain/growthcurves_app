@@ -279,3 +279,60 @@ def test_n_settings_preset_sets_both_pages(monkeypatch):
     assert app.number_input(key="analysis_drop_margin").value == 5
     assert app.number_input(key="batch_min_fold").value == 1.3
     assert not [w for w in app.warning if "Session State" in str(w.value)]
+
+
+def test_l_exact_timestamps_are_kept_by_the_readers(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(REPO / "AutoGrowth"))
+    from process_data import read_chibio_csv, read_pioreactor_csv
+
+    csv = tmp_path / "pio.csv"
+    pd.DataFrame(
+        {
+            "timestamp_localtime": ["2025-06-16 18:00:01.4", "2025-06-16 18:00:02.4"],
+            "pioreactor_unit": ["P1", "P1"],
+            "od_reading": [0.1, 0.2],
+        }
+    ).to_csv(csv, index=False)
+    rounded, _ = read_pioreactor_csv(str(csv), round_time=5)
+    exact, _ = read_pioreactor_csv(str(csv), round_time=5, exact=True)
+    assert rounded["timestamp_rounded"].nunique() == 1  # both round to 18:00:00
+    assert exact["timestamp_rounded"].tolist() == exact["timestamp_localtime"].tolist()
+
+    chibio = tmp_path / "M0.csv"
+    pd.DataFrame({"exp_time": [1.4, 3.9], "od_measured": [0.1, 0.2]}).to_csv(
+        chibio, index=False
+    )
+    df, _ = read_chibio_csv([chibio], round_time=5, exact=True)
+    assert df["elapsed_time_in_seconds"].tolist() == [1.4, 3.9]
+
+
+def test_l_filters_use_each_reactors_own_reads_with_exact_timestamps(monkeypatch):
+    """Two reactors read at alternating times: every other row is missing for
+    each, which IQR windows over rows and forward filling must not see."""
+    monkeypatch.chdir(REPO)
+    n = 120
+    t1 = pd.date_range(START, periods=n, freq="60s")
+    t2 = t1 + pd.Timedelta("30s")
+    y = np.linspace(0.1, 0.5, n)
+    y1 = y.copy()
+    y1[60] = 3.0  # an outlier of r1
+    wide = pd.concat(
+        [pd.Series(y1, index=t1, name="r1"), pd.Series(y, index=t2, name="r2")], axis=1
+    ).sort_index()
+    app = AppTest.from_file(str(REPO / "AutoGrowth/app.py"), default_timeout=60)
+    app.session_state["df_raw_od_data"] = wide.reset_index()
+    app.session_state["df_wide_raw_od_data"] = wide
+    app.session_state["start_time"] = START
+    app.session_state["reactor_type"] = "PioReactor"
+    app.session_state["opt_exact_timestamps"] = True
+    app.session_state["opt_fill_na"] = True
+    app.run()
+    assert not app.exception
+    _apply(app)
+
+    df = app.session_state["df_rolling"]
+    # each reactor keeps only its own read times, with its outlier filled
+    assert df["r1"].notna().sum() == n and df["r2"].notna().sum() == n
+    masked = app.session_state["masked"]
+    assert masked["r1"].sum() == 1 and masked["r2"].sum() == 0
+    assert df["r1"].dropna().max() < 1
