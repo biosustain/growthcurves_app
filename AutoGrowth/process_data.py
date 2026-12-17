@@ -64,6 +64,64 @@ def detect_outliers_column(s: pd.Series, **kwargs) -> pd.Series:
     ).astype(bool)
 
 
+def calibration_anchors(
+    column: pd.Series, targets: list[float], endpoint_window: int
+) -> dict | str:
+    """Anchors of one reactor's linear OD calibration, or the reason it cannot
+    be calibrated.
+
+    The medians of the first and last ``endpoint_window`` non-missing reads
+    (fewer, non-overlapping, for short curves) map to the first and last target
+    OD. Returns ``{"start_index", "end_index", "source_start", "source_end",
+    "target_start", "target_end", "slope"}`` with the index labels of the reads
+    in each endpoint window.
+    """
+    if len(targets) < 2:
+        return "fewer than two OD values in adjustment table"
+    positions = column.notna().to_numpy().nonzero()[0]
+    if len(positions) < 2:
+        return "fewer than two available OD readings"
+    window = min(endpoint_window, len(positions) // 2)
+    start_pos, end_pos = positions[:window], positions[-window:]
+    source_start = column.iloc[start_pos].median()
+    source_end = column.iloc[end_pos].median()
+    if source_end == source_start:
+        return "identical start and end median OD readings"
+    target_start, target_end = targets[0], targets[-1]
+    return {
+        "start_index": column.index[start_pos],
+        "end_index": column.index[end_pos],
+        "source_start": float(source_start),
+        "source_end": float(source_end),
+        "target_start": float(target_start),
+        "target_end": float(target_end),
+        "slope": float((target_end - target_start) / (source_end - source_start)),
+    }
+
+
+def calibration_targets(adjustment_table: pd.DataFrame) -> dict:
+    """Target ODs per reactor of an adjustment table, in table order."""
+    missing_columns = {"reactor", "od"} - set(adjustment_table.columns)
+    if missing_columns:
+        raise KeyError(
+            "Adjustment table is missing columns: "
+            f"{', '.join(sorted(missing_columns))}.",
+        )
+    table = adjustment_table.loc[:, ["reactor", "od"]].dropna(subset=["reactor"])
+    return {
+        reactor: group["od"].dropna().tolist()
+        for reactor, group in table.groupby("reactor", sort=False)
+    }
+
+
+def _column_of(df: pd.DataFrame, reactor):
+    """Column label of reactor in df, matched as text (tables read from files
+    give str, OD data may have numeric labels)."""
+    if reactor in df.columns:
+        return reactor
+    return next((c for c in df.columns if str(c) == str(reactor)), None)
+
+
 def apply_linear_adjustments(
     df_rolling: pd.DataFrame,
     adjustment_table: pd.DataFrame,
@@ -72,56 +130,29 @@ def apply_linear_adjustments(
     """Map each reactor's start and end window medians to its target ODs.
 
     Each window uses up to ``endpoint_window`` non-missing readings from its
-    end of the time-ordered curve. Short curves use smaller, non-overlapping
-    windows. The same affine transformation applies to every reading. A
-    one-point window anchors the first and last available readings directly.
+    end of the time-ordered curve (see ``calibration_anchors``), so reads left
+    out (set to NaN, e.g. outside the time windows) do not count. The same
+    affine transformation applies to every reading. A one-point window anchors
+    the first and last available readings directly.
     """
     if not isinstance(endpoint_window, Integral) or endpoint_window < 1:
         raise ValueError("The OD adjustment window must be a positive integer.")
 
-    missing_columns = {"reactor", "od"} - set(adjustment_table.columns)
-    if missing_columns:
-        raise KeyError(
-            "Adjustment table is missing columns: "
-            f"{', '.join(sorted(missing_columns))}.",
-        )
-
     warnings = []
     adjusted = df_rolling.copy()
-    table = adjustment_table.loc[:, ["reactor", "od"]].dropna(subset=["reactor"])
-
-    for reactor, group in table.groupby("reactor", sort=False):
-        if reactor not in df_rolling.columns:
+    for reactor, targets in calibration_targets(adjustment_table).items():
+        col = _column_of(df_rolling, reactor)
+        if col is None:
             warnings.append(f"Reactor '{reactor}' not found in df_rolling columns.")
             continue
-        targets = group["od"].dropna().tolist()
-        if len(targets) < 2:
-            warnings.append(
-                f"Reactor '{reactor}' has fewer than two OD values in adjustment table."
-            )
+        anchors = calibration_anchors(df_rolling[col], targets, endpoint_window)
+        if isinstance(anchors, str):
+            warnings.append(f"Reactor '{reactor}' has {anchors}.")
             continue
-
-        column = df_rolling[reactor]
-        positions = column.notna().to_numpy().nonzero()[0]
-        if len(positions) < 2:
-            warnings.append(
-                f"Reactor '{reactor}' has fewer than two available OD readings."
-            )
-            continue
-
-        window = min(endpoint_window, len(positions) // 2)
-        source_start = column.iloc[positions[:window]].median()
-        source_end = column.iloc[positions[-window:]].median()
-        if source_end == source_start:
-            warnings.append(
-                f"Reactor '{reactor}' has identical start and end median OD readings."
-            )
-            continue
-
-        target_start, target_end = targets[0], targets[-1]
-        slope = (target_end - target_start) / (source_end - source_start)
-        calibrated = target_start + (column - source_start) * slope
-        adjusted[reactor] = calibrated
+        adjusted[col] = (
+            anchors["target_start"]
+            + (df_rolling[col] - anchors["source_start"]) * anchors["slope"]
+        )
 
     return adjusted, warnings
 

@@ -1,5 +1,6 @@
 """User feedback items (letters as in feedback_plan.md)."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -138,3 +139,73 @@ def test_g_margin_leaves_out_reads_around_each_dilution(monkeypatch):
             assert abs((p0 - p1) - 3 * step) < 1e-6
         if e0 < 11.9:
             assert abs((e1 - e0) - 3 * step) < 1e-6
+
+
+def _calibrated_upload_app(monkeypatch):
+    """Upload page with linear reads 0.1..2.1 over 20 h and a calibration table."""
+    monkeypatch.chdir(REPO)
+    index = pd.date_range(START, periods=201, freq="360s")  # 20 h
+    wide = pd.DataFrame({"r1": np.linspace(0.1, 2.1, 201)}, index=index)
+    app = AppTest.from_file(str(REPO / "AutoGrowth/app.py"), default_timeout=60)
+    app.session_state["df_raw_od_data"] = wide.reset_index()
+    app.session_state["df_wide_raw_od_data"] = wide
+    app.session_state["start_time"] = START
+    app.session_state["reactor_type"] = "PioReactor"
+    app.session_state["df_od_adjustment"] = pd.DataFrame(
+        {"reactor": ["r1", "r1"], "od": [0.05, 1.0]}
+    )
+    app.session_state["od_adjustment_upload_name"] = "calibration.csv"
+    app.run()
+    assert not app.exception
+    return app
+
+
+def _apply(app):
+    next(
+        b for b in app.button if b.label == "Apply options to uploaded data"
+    ).click().run()
+    assert not app.exception
+
+
+def _first_last(app):
+    s = app.session_state["df_rolling"]["r1"].dropna()
+    return round(float(s.iloc[0]), 6), round(float(s.iloc[-1]), 6)
+
+
+def test_k_calibration_uses_the_reads_in_the_time_windows(monkeypatch):
+    app = _calibrated_upload_app(monkeypatch)
+    _apply(app)
+    assert _first_last(app) == (0.05, 1.0)
+
+    # narrowing the window after Apply recalibrates on the reads left
+    next(s for s in app.slider if s.label == "Global time window (hours)").set_value(
+        (5.0, 15.0)
+    ).run()
+    assert not app.exception
+    assert _first_last(app) == (0.05, 1.0)
+    df = app.session_state["df_rolling"]["r1"].dropna()
+    assert df.index.min() >= 5.0 and df.index.max() <= 15.0
+    assert app.session_state["is_df_rolling_adjusted"] is True
+    # and the calibration plot is shown in Step 3
+    titles = [
+        json.loads(c.proto.spec)["layout"]["title"]["text"]
+        for c in app.get("plotly_chart")
+    ]
+    assert any(t.startswith("OD calibration – r1") for t in titles)
+
+
+def test_k_sessions_saved_before_are_not_calibrated_twice(monkeypatch):
+    app = _calibrated_upload_app(monkeypatch)
+    _apply(app)
+    calibrated = app.session_state["df_rolling"]
+    # an older session: its df_processed is already calibrated, no flag
+    del app.session_state["df_processed_calibrated"]
+    app.session_state["df_processed"] = calibrated
+    next(s for s in app.slider if s.label == "Global time window (hours)").set_value(
+        (5.0, 15.0)
+    ).run()
+    assert not app.exception
+    df = app.session_state["df_rolling"]["r1"].dropna()
+    pd.testing.assert_series_equal(
+        df, calibrated["r1"].loc[df.index], check_names=False
+    )

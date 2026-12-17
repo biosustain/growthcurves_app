@@ -2,12 +2,14 @@ import numbers
 
 import pandas as pd
 import streamlit as st
-from plots import plot_reads
+from plots import plot_calibration, plot_reads
 from process_data import (
     DEFAULT_OD_ADJUSTMENT_WINDOW,
     REQUIRED_COLUMNS,
     REQUIRED_COLUMNS_NAME_MAP,
     apply_linear_adjustments,
+    calibration_anchors,
+    calibration_targets,
     detect_outliers_column,
     process_chibio_data,
     process_od_pioreactor,
@@ -43,6 +45,62 @@ TIME_WINDOW_KEYS = (
 )
 
 
+# OD calibration of the last Apply, run on the reads in the time windows. A
+# df_processed of sessions saved before (no "df_processed_calibrated") is calibrated.
+CALIBRATION_KEYS = (
+    "od_calibration_table",
+    "od_calibration_window",
+    "od_calibration_warnings",
+    "df_processed_calibrated",
+)
+
+
+def calibrate(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """df calibrated with the table of the last Apply, if df_processed is not
+    calibrated yet; reads set to NaN (outside the time windows) do not count for
+    the calibration endpoints."""
+    ss = st.session_state
+    table = ss.get("od_calibration_table")
+    if table is None or ss.get("df_processed_calibrated", True):
+        return df, []
+    return apply_linear_adjustments(
+        df, table, endpoint_window=int(ss.get("od_calibration_window", 1))
+    )
+
+
+def windowed(df_processed: pd.DataFrame, windows) -> pd.DataFrame:
+    """df_rolling: the processed reads in the time windows, calibrated on them."""
+    df = apply_time_windows(df_processed, *windows) if windows else df_processed
+    df, warnings = calibrate(df)
+    st.session_state["od_calibration_warnings"] = warnings
+    return df
+
+
+def calibration_plot(df_processed: pd.DataFrame, windows, reactor):
+    """Calibration plot of one reactor, or None when it is not calibrated here."""
+    ss = st.session_state
+    table = ss.get("od_calibration_table")
+    if table is None or ss.get("df_processed_calibrated", True):
+        return None
+    targets = {str(k): v for k, v in calibration_targets(table).items()}
+    if str(reactor) not in targets or reactor not in df_processed.columns:
+        return None
+    reads = apply_time_windows(df_processed, *windows)[reactor]
+    anchors = calibration_anchors(
+        reads, targets[str(reactor)], int(ss.get("od_calibration_window", 1))
+    )
+    if isinstance(anchors, str):
+        return None
+    return plot_calibration(
+        reads,
+        anchors,
+        title=(
+            f"OD calibration – {reactor}: calibrated = {anchors['target_start']:.3g} "
+            f"+ (OD − {anchors['source_start']:.3g}) × {anchors['slope']:.3g}"
+        ),
+    )
+
+
 def callback_clear_raw_data():
     st.session_state["df_raw_od_data"] = None
     st.session_state["df_wide_raw_od_data"] = None
@@ -54,6 +112,8 @@ def callback_clear_raw_data():
     st.session_state["df_processed"] = None
     st.session_state["df_rolling"] = None
     st.session_state["upload_processing_summary_msg"] = None
+    for key in CALIBRATION_KEYS:
+        st.session_state.pop(key, None)
     # reset the time windows and reactor selection of the previous data
     for key in list(st.session_state):
         if key in TIME_WINDOW_KEYS or str(key).startswith(
@@ -671,7 +731,9 @@ with st.container(border=True, key="card_upload_2"):
         step=1,
         help=(
             "Only used with an OD adjustment table. "
-            "The medians of the first and last windows match the target ODs. "
+            "The medians of the first and last reads in the time windows match the "
+            "target ODs, so reads before the calibration start can be left out with "
+            "the time windows. "
             "Short curves use smaller, non-overlapping windows. A one-point "
             "window anchors the first and last available readings directly. "
             "With larger windows, individual endpoints can differ from the targets."
@@ -976,31 +1038,30 @@ if button_pressed:
                 "Re-applying will overwrite previous adjustments."
             )
         try:
-            df_rolling, adjustment_warnings = apply_linear_adjustments(
-                df_rolling, df_adjustments, endpoint_window=od_adjustment_window
-            )
-            msg += f"- OD calibration uses up to {od_adjustment_window} points per endpoint.\n"
+            calibration_targets(df_adjustments)
         except KeyError as e:
             error_text = str(e.args[0]) if e.args else str(e)
             st.error(
                 f"Check that the required header and columns are present. {error_text}"
             )
             st.stop()
-        if adjustment_warnings:
-            msg += "- OD calibration warnings:\n"
-        for warning in adjustment_warnings:
-            st.warning(warning)
-            msg += f"    - {warning}\n"
+        msg += (
+            f"- OD calibration uses up to {od_adjustment_window} points per endpoint, "
+            "taken from the reads in the time windows.\n"
+        )
 
     #### switch wide data to time elapsed in hours ####################################
     df_rolling.index = elapsed_hours(df_rolling.index)
 
-    # Untrimmed processed data; df_rolling (used downstream) is this data in the
-    # time windows of Step 2
+    # Untrimmed, uncalibrated processed data; df_rolling (used downstream) is this
+    # data in the time windows of Step 2, calibrated on the reads in them
     st.session_state["df_processed"] = df_rolling
-    st.session_state["df_rolling"] = df_rolling
+    st.session_state["od_calibration_table"] = df_adjustments
+    st.session_state["od_calibration_window"] = int(od_adjustment_window)
+    st.session_state["df_processed_calibrated"] = False
+    st.session_state["df_rolling"] = windowed(df_rolling, windows)
+    st.session_state["applied_time_windows"] = windows
     st.session_state["is_df_rolling_adjusted"] = df_adjustments is not None
-    st.session_state.pop("applied_time_windows", None)
 
     st.session_state["rolling_window_iqr"] = int(rolling_window_iqr)
 
@@ -1019,7 +1080,7 @@ if ss.get("df_processed") is None:
 df_processed = ss["df_processed"]
 if windows is not None and df_processed is not None:
     if ss.get("applied_time_windows") != windows:
-        ss["df_rolling"] = apply_time_windows(df_processed, *windows)
+        ss["df_rolling"] = windowed(df_processed, windows)
         ss["applied_time_windows"] = windows
     reactors = list(df_wide.columns)
     if ss.get("review_reactor") not in reactors:
@@ -1077,12 +1138,17 @@ if windows is not None and df_processed is not None:
             ),
             width="stretch",
         )
+        for warning in ss.get("od_calibration_warnings") or []:
+            st.warning(f"OD calibration: {warning}")
         df_rolling = ss.get("df_rolling")
         if reactor in df_rolling.columns:
             st.plotly_chart(
                 plot_reads(df_rolling[reactor], title=f"Processed reads – {reactor}"),
                 width="stretch",
             )
+        calibration = calibration_plot(df_processed, windows, reactor)
+        if calibration is not None:
+            st.plotly_chart(calibration, width="stretch")
 # endregion
 
 # region: Debugging and inspection
