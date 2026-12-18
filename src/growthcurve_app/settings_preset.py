@@ -56,6 +56,14 @@ def is_setting(key: str) -> bool:
     return key in KEYS or str(key).startswith(PREFIXES)
 
 
+def keep_settings(state: MutableMapping) -> None:
+    """Keep the settings in state between pages. Run on every page (from the
+    entry point): a value written by the app survives while its widget is not
+    rendered, a widget's own value does not."""
+    for key in [k for k in state.keys() if is_setting(k)]:
+        state[key] = state[key]
+
+
 def collect(state: Mapping) -> dict[str, Any]:
     """The settings in state, as JSON-serialisable values."""
     out = {}

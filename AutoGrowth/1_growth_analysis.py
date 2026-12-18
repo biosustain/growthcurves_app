@@ -12,6 +12,11 @@ Session state
 - analysis_fits: {curve id: fit result}; refitted on demand if missing.
 - analysis_options: options of the last run.
 - analysis_dilutions: {reactor: [(peak, end) hours]} or None for batch data.
+- analysis_saved_options: {"batch" | "dilutions": {batch_* widget key: value}},
+  the curve analysis parameters last set without and with dilutions (uploaded
+  events and automatic detection share theirs).
+- The dilution and curve analysis settings are kept between pages by the entry
+  point (``settings_preset.keep_settings``).
 - an_*__{curve id}: widget state of the review controls of one curve.
 """
 
@@ -114,24 +119,26 @@ def _key(name: str, cid: str) -> str:
     return f"an_{name}__{cid}"
 
 
-def _keep(*keys):
-    """Keep widget values when navigating between pages."""
-    for k in keys:
-        if k in ss:
-            ss[k] = ss[k]
-
-
 def _clear_curve_widgets():
     for k in [k for k in ss if str(k).startswith("an_")]:
         del ss[k]
 
 
 def _on_mode_change():
-    """Let the no-growth checks take the defaults of the new mode."""
+    """Restore the curve analysis parameters last set for batch or dilution data,
+    or let the no-growth checks take the defaults of the new mode."""
     if ss.get("analysis_dilution_mode") is None:  # pill clicked off
         ss["analysis_dilution_mode"] = "none"
     for k in QC_WIDGET_KEYS:
         ss.pop(k, None)
+    saved = ss.get("analysis_saved_options", {}).get(_mode(), {})
+    ss.update({k: v for k, v in saved.items() if str(k).startswith("batch_")})
+
+
+def _save_options():
+    """Remember the curve analysis parameters for batch or dilution data."""
+    saved = ss.setdefault("analysis_saved_options", {})
+    saved[_mode()] = {k: ss[k] for k in ss if str(k).startswith("batch_")}
 
 
 def _mode() -> str:
@@ -1047,14 +1054,6 @@ if df_rolling is None:
     show_warning_to_upload_data()
     st.stop()
 
-_keep(
-    "analysis_dilution_mode",
-    "analysis_detection_k",
-    "analysis_skip_first",
-    "analysis_skip_last",
-    "analysis_drop_margin",
-)
-
 with st.container(border=True, key="card_analysis_1"):
     st.header("Step 1. Configure and Run Analysis")
     st.subheader("Set dilution detection")
@@ -1137,23 +1136,18 @@ with st.container(border=True, key="card_analysis_1"):
 
     st.divider()
     st.subheader("Set curve analysis parameters")
-    saved = ss.setdefault("analysis_saved_options", {})
-    defaults = {**QC_DEFAULTS[_mode()], **saved.get(_mode(), {})}
+    defaults = QC_DEFAULTS[_mode()]
     options = render_upload_style_analysis_options(
         min_window_points=3,
         max_window_points=500,
-        default_window_points=defaults.get("window_points", 5),
         min_data_points_default=defaults["min_data_points"],
         min_signal_to_noise_default=defaults["min_signal_to_noise"],
         min_od_increase_default=defaults["min_od_increase"],
         min_growth_rate_default=defaults["min_growth_rate"],
         min_fold_default=defaults["min_fold"],
-        default_smooth=analyze.smooth_to_number(defaults.get("smooth_mode", "auto")),
-        default_window_hours=defaults.get("min_window_hours", 0.0),
+        default_window_hours=defaults["min_window_hours"],
     )
-    saved[_mode()] = {
-        k: options[k] for k in [*QC_DEFAULTS["batch"], "window_points", "smooth_mode"]
-    }
+    _save_options()
     render_parameter_calculation_table_upload_style(options)
     run = st.button("Run Analysis", type="primary", width="stretch")
 

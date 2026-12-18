@@ -336,3 +336,70 @@ def test_l_filters_use_each_reactors_own_reads_with_exact_timestamps(monkeypatch
     masked = app.session_state["masked"]
     assert masked["r1"].sum() == 1 and masked["r2"].sum() == 0
     assert df["r1"].dropna().max() < 1
+
+
+SETTINGS = {
+    "analysis_dilution_mode": "auto",
+    "analysis_detection_k": 5.0,
+    "analysis_drop_margin": 4,
+    "analysis_skip_first": True,
+    "batch_model_family": "Phenomenological parametric",
+    "batch_min_fold": 1.7,
+}
+
+
+def _settings(app):
+    return {k: app.session_state[k] for k in SETTINGS if k in app.session_state}
+
+
+def _analysis_app(monkeypatch):
+    monkeypatch.chdir(REPO)
+    app = AppTest.from_file(str(REPO / "AutoGrowth/app.py"), default_timeout=90)
+    app.run()
+    app.switch_page("1_growth_analysis.py")
+    app.session_state["df_rolling"] = _turbidostat_df()
+    app.run()
+    assert not app.exception
+    return app
+
+
+def test_analysis_settings_are_kept_between_pages(monkeypatch):
+    app = _analysis_app(monkeypatch)
+    app.pills(key="analysis_dilution_mode").set_value("auto").run()
+    app.number_input(key="analysis_detection_k").set_value(5.0).run()
+    app.number_input(key="analysis_drop_margin").set_value(4).run()
+    app.checkbox(key="analysis_skip_first").check().run()
+    app.selectbox(key="batch_model_family").set_value(
+        "Phenomenological parametric"
+    ).run()
+    app.number_input(key="batch_min_fold").set_value(1.7).run()
+
+    app.switch_page("3_comparative_plots.py").run()
+    app.switch_page("1_growth_analysis.py").run()
+    assert not app.exception
+    assert _settings(app) == SETTINGS
+    assert app.number_input(key="batch_min_fold").value == 1.7
+
+
+def test_curve_parameters_are_remembered_for_batch_and_dilutions(monkeypatch):
+    """Uploaded events and automatic detection share their parameters."""
+    app = _analysis_app(monkeypatch)
+    app.number_input(key="batch_min_fold").set_value(1.8).run()
+    app.pills(key="analysis_dilution_mode").set_value("events").run()
+    assert app.number_input(key="batch_min_fold").value == 1.1  # default
+    app.number_input(key="batch_min_fold").set_value(1.2).run()
+    app.pills(key="analysis_dilution_mode").set_value("auto").run()
+    assert app.number_input(key="batch_min_fold").value == 1.2  # shared
+    app.number_input(key="batch_min_fold").set_value(1.3).run()
+    app.number_input(key="analysis_detection_k").set_value(6.0).run()
+    # leave with the detection threshold hidden: it is kept all the same
+    app.pills(key="analysis_dilution_mode").set_value("none").run()
+    assert app.number_input(key="batch_min_fold").value == 1.8
+
+    app.switch_page("3_comparative_plots.py").run()
+    app.switch_page("1_growth_analysis.py").run()
+    for mode, fold in [("none", 1.8), ("events", 1.3), ("auto", 1.3)]:
+        app.pills(key="analysis_dilution_mode").set_value(mode).run()
+        assert not app.exception
+        assert app.number_input(key="batch_min_fold").value == fold
+    assert app.number_input(key="analysis_detection_k").value == 6.0
