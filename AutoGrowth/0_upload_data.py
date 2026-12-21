@@ -102,6 +102,28 @@ def calibration_plot(df_processed: pd.DataFrame, windows, reactor):
     )
 
 
+REACTORS_INCLUDED_MARKER = "- Reactors included in analysis:"
+
+
+def loading_summary(ss) -> str:
+    """Summary of loading the data, without the filtering lines of Step 2.
+
+    The filtering lines are rebuilt on every application of the options, so they must
+    not be part of the starting point (else re-applying would duplicate them).
+    """
+    base = ss.get("upload_loading_summary_msg")
+    if base is None:  # restored session: strip the filtering part of the saved text
+        base = (ss.get("upload_processing_summary_msg") or "").split(
+            REACTORS_INCLUDED_MARKER
+        )[0]
+    return base
+
+
+def per_reactor(counts: pd.Series) -> str:
+    """Per reactor counts, e.g. 'R1: 3, R2: 0'."""
+    return ", ".join(f"{reactor}: {int(n):,d}" for reactor, n in counts.items())
+
+
 def callback_clear_raw_data():
     st.session_state["df_raw_od_data"] = None
     st.session_state["df_wide_raw_od_data"] = None
@@ -113,6 +135,7 @@ def callback_clear_raw_data():
     st.session_state["df_processed"] = None
     st.session_state["df_rolling"] = None
     st.session_state["upload_processing_summary_msg"] = None
+    st.session_state["upload_loading_summary_msg"] = None
     for key in CALIBRATION_KEYS:
         st.session_state.pop(key, None)
     # reset the time windows and reactor selection of the previous data
@@ -798,7 +821,7 @@ if button_pressed and file is None and df_raw_od_data is None:
     extra_warn.warning("No data uploaded.")
     st.stop()
 
-msg = st.session_state.get("upload_processing_summary_msg", "")
+msg = loading_summary(st.session_state)
 
 
 # File Uploaded ########################################################################
@@ -895,6 +918,7 @@ if file and (new_upload or button_pressed):
 
     st.session_state["df_raw_od_data"] = df_raw_od_data
     st.session_state["df_wide_raw_od_data"] = df_wide_raw_od_data
+    st.session_state["upload_loading_summary_msg"] = msg
     st.session_state["upload_processing_summary_msg"] = msg
     if new_upload:
         # rerun so the form lists the uploaded reactors
@@ -910,7 +934,9 @@ if button_pressed:
         st.warning("No reactors selected. Select at least one reactor to continue.")
         st.stop()
     st.session_state["reactors_selected"] = reactors_selected
-    msg += "reactors included in analysis: " + ", ".join(reactors_selected) + "\n"
+    # start from the loading summary: re-applying the options must not append twice
+    msg = loading_summary(st.session_state)
+    msg += f"{REACTORS_INCLUDED_MARKER} " + ", ".join(reactors_selected) + "\n"
     # the uploaded data keeps all reactors, so excluded ones can be included again
     df_wide_raw_od_data = df_wide_raw_od_data[reactors_selected]
 
@@ -923,7 +949,7 @@ if button_pressed:
     # df_wide_raw_od_data_filtered will now be used
     df_wide_raw_od_data_filtered = df_wide_raw_od_data.copy()
 
-    msg += "Applied data filtering options:\n"
+    msg += "\nApplied data filtering options:\n\n"
 
     #### Apply Data Filtering options ##################################################
     # all to df_wide_raw_od_data_filtered
@@ -937,7 +963,7 @@ if button_pressed:
         msg += (
             f"- Number of extreme values detected: {mask_extreme_values.sum().sum()}\n"
         )
-        msg += f"   - in detail: {mask_extreme_values.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_extreme_values.sum())}\n"
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
             mask_extreme_values
         )
@@ -987,7 +1013,7 @@ if button_pressed:
                 masked = masked | mask_outliers
                 n_out = mask_outliers.sum().sum()
                 msg += f"- Number of outliers detected (IQR): {n_out}\n"
-                msg += f"   - in detail: {mask_outliers.sum().to_dict()}\n"
+                msg += f"   - in detail: {per_reactor(mask_outliers.sum())}\n"
                 df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
                     mask_outliers
                 )
@@ -1000,7 +1026,7 @@ if button_pressed:
             ).astype(bool)
             n_out = mask_outliers.sum().sum()
             msg += f"- Number of outliers detected ({outlier_method}): {n_out}\n"
-            msg += f"   - in detail: {mask_outliers.sum().to_dict()}\n"
+            msg += f"   - in detail: {per_reactor(mask_outliers.sum())}\n"
             masked = masked | mask_outliers
             df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
                 mask_outliers
@@ -1010,13 +1036,12 @@ if button_pressed:
     n_negative = (df_wide_raw_od_data_filtered < 0).sum().sum()
     if n_negative > 0:
         st.warning(f"Found {n_negative:,d} negative OD readings.")
-        msg += f"- Found {n_negative:,d} negative OD readings.\n"
     if remove_negative:
         mask_negative = df_wide_raw_od_data_filtered < 0
         msg += (
             f"- Setting {mask_negative.sum().sum():,d} negative OD readings to NaN.\n"
         )
-        msg += f"   - in detail: {mask_negative.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_negative.sum())}\n"
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(mask_negative)
         masked = masked | mask_negative
     else:
@@ -1045,7 +1070,7 @@ if button_pressed:
             f"- Imputed {n_imputed:,d} negative OD readings using"
             f" centered rolling mean (window={window}).\n"
         )
-        msg += f"   - in detail: {mask_negative.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_negative.sum())}\n"
         masked = masked | mask_negative
         del temp, rolling_mean, mask_negative
 
@@ -1059,7 +1084,7 @@ if button_pressed:
         if exact_timestamps:  # missing reads: removed by the filters
             mask_na &= df_wide_raw_od_data.notna()
         msg += f"- Filling {mask_na.sum().sum():,d} missing OD readings.\n"
-        msg += f"   - in detail: {mask_na.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_na.sum())}\n"
         # ! should I visualize the values differently?
         filled = df_wide_raw_od_data_filtered.ffill().bfill()
         if exact_timestamps:
