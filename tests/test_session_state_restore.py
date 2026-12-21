@@ -20,9 +20,7 @@ def _corrupt_zip() -> bytes:
 
 def test_invalid_zip_leaves_state_even_with_clear():
     state = {"custom_id": "old", "df": pd.DataFrame({"a": [1]})}
-    restored, warnings = restore_session_state_from_zip(
-        state, b"not a zip", clear=True
-    )
+    restored, warnings = restore_session_state_from_zip(state, b"not a zip", clear=True)
     assert not restored and warnings
     assert state["custom_id"] == "old" and "df" in state
 
