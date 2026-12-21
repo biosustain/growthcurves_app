@@ -340,3 +340,26 @@ def test_umax_window_at_the_edge_is_flagged():
         t, {"model_name": "spline", "fit_t_min": 0.0, "fit_t_max": 2.0}
     )
     assert not pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": None})
+
+
+def test_input_changes_notice_added_reactors_and_widened_reads():
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.ones(41), 2: np.ones(41)}, index=t)
+    covered = pipeline.run_inputs(df)
+    assert covered == {
+        "r1": {"first": 0.0, "last": 20.0},
+        "2": {"first": 0.0, "last": 20.0},
+    }
+    assert pipeline.input_changes(covered, df) == ([], [], covered)
+
+    # trimmed to 6-20 h and reactor 2 excluded: nothing uncovered, bounds narrow
+    trimmed = df.loc[6.0:, ["r1"]]
+    added, widened, covered = pipeline.input_changes(covered, trimmed)
+    assert (added, widened) == ([], [])
+    assert covered == {"r1": {"first": 6.0, "last": 20.0}}
+
+    # widened again and reactor 2 included again: both stay uncovered
+    for _ in range(2):
+        added, widened, covered = pipeline.input_changes(covered, df)
+        assert (added, widened) == (["2"], ["r1"])
+        assert covered == {"r1": {"first": 6.0, "last": 20.0}}

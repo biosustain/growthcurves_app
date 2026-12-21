@@ -1,6 +1,16 @@
+import hashlib
+
 import streamlit as st
 
 from growthcurve_app import pipeline
+
+ANALYSIS_KEYS = (
+    "analysis_curves",
+    "analysis_fits",
+    "analysis_curve",
+    "analysis_inputs",
+    "analysis_events_key",
+)
 
 
 def page_header_with_help(title: str, help_text: str):
@@ -37,30 +47,93 @@ def render_markdown(fpath: str):
     st.write(about_content)
 
 
+def events_key() -> str | None:
+    """Fingerprint of the dilution events file and how it is read, or None when
+    no file is uploaded. Stored with an analysis run on the events file."""
+    ss = st.session_state
+    data = ss.get("turbidostat_meta_upload_bytes")
+    if data is None:
+        return None
+    h = hashlib.sha1(bytes(data))
+    for k in ("start_time", "turbidostat_timestamp_col", "turbidostat_reactor_col"):
+        h.update(repr(ss.get(k)).encode())
+    return h.hexdigest()
+
+
+def store_run_inputs(df, dilution_mode: str):
+    """Remember what a new analysis was run on, for ``drop_stale_analysis``."""
+    ss = st.session_state
+    ss["analysis_inputs"] = pipeline.run_inputs(df)
+    ss["analysis_events_key"] = events_key() if dilution_mode == "events" else None
+
+
+def _clear_analysis(reason: str):
+    ss = st.session_state
+    for k in ANALYSIS_KEYS:
+        ss.pop(k, None)
+    st.info(f"{reason}: run the analysis again.")
+
+
 def drop_stale_analysis():
     """Bring the stored analysis in line with the current data.
 
     The data can change after an analysis on the Upload Data page (reactors
-    excluded, time windows trimmed, processing options changed, another file
-    uploaded). Curves the data no longer covers are removed with their fits;
-    curves whose readings changed are refitted with their own settings, which
-    resets their lasso selection and manual edits. Both are reported and the
-    curve review widgets are reset. If no curve is left, the stored analysis is
-    cleared so it is run again.
+    excluded or included, time windows trimmed or widened, processing options
+    changed, another file or dilution events file uploaded).
+
+    - Another dilution events file (for an analysis run on one): the stored
+      analysis is cleared, as its windows came from the old file.
+    - Curves the data no longer covers are removed with their fits; curves
+      whose readings changed are refitted with their own settings, which resets
+      their lasso selection and manual edits. Both are reported and the curve
+      review widgets are reset. If no curve is left, the stored analysis is
+      cleared so it is run again.
+    - Reads the analysis does not cover (reactors included again, a widened
+      time window) are reported until the analysis is run again.
     """
     ss = st.session_state
     df, curves = ss.get("df_rolling"), ss.get("analysis_curves")
     if df is None or not curves:
         return
+    stored, current = ss.get("analysis_events_key"), events_key()
+    # a restored session has no events file bytes: nothing to compare
+    if stored is not None and current is not None and stored != current:
+        _clear_analysis("The dilution events file changed since the last analysis")
+        return
+    _refresh_curves(df, curves)
+    if ss.get("analysis_curves"):
+        _report_uncovered_reads(df)
+
+
+def _report_uncovered_reads(df):
+    """Warn about reads the analysis has no curves for. Sessions saved before
+    the covered reads were stored take the current reads as covered."""
+    ss = st.session_state
+    covered = ss.get("analysis_inputs")
+    if covered is None:
+        ss["analysis_inputs"] = pipeline.run_inputs(df)
+        return
+    added, widened, ss["analysis_inputs"] = pipeline.input_changes(covered, df)
+    if added:
+        st.warning(
+            "Reactors not in the last analysis: "
+            f"{', '.join(sorted(added))}. Run the analysis again to include them."
+        )
+    if widened:
+        st.warning(
+            "Reads outside the analysed windows (time window widened): "
+            f"{', '.join(sorted(widened))}. Run the analysis again to include them."
+        )
+
+
+def _refresh_curves(df, curves):
+    """Remove the curves df no longer covers and refit those whose reads
+    changed (see ``drop_stale_analysis``)."""
+    ss = st.session_state
     stale = pipeline.stale_curves(df, curves)
     changed = pipeline.changed_curves(df, curves)
     if len(stale) == len(curves):
-        for k in ("analysis_curves", "analysis_fits", "analysis_curve"):
-            ss.pop(k, None)
-        st.info(
-            "The uploaded data changed since the last analysis: run the analysis "
-            "again."
-        )
+        _clear_analysis("The uploaded data changed since the last analysis")
         return
     if not stale and not changed and all("signature" in c for c in curves.values()):
         return

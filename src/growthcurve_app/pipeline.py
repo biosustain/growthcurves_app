@@ -258,6 +258,49 @@ def refresh(
     return out_curves, out_fits, dropped, refitted
 
 
+def run_inputs(df: pd.DataFrame) -> dict[str, dict]:
+    """Reads the analysis covers, per reactor (as text): ``first`` and ``last``
+    read time. Stored when the analysis is run, to
+    notice reads it does not cover after the data changed (see
+    ``input_changes``). Reactors without reads are left out. JSON-serializable,
+    so it survives a saved session."""
+    out = {}
+    for r in df.columns:
+        t = reactor_series(df, r).index
+        if len(t):
+            out[str(r)] = {"first": float(t[0]), "last": float(t[-1])}
+    return out
+
+
+def input_changes(
+    covered: dict[str, dict], df: pd.DataFrame
+) -> tuple[list[str], list[str], dict[str, dict]]:
+    """Compare the reads the analysis covers with the current readings ``df``.
+
+    Returns ``(added, widened, covered)``: reactors of ``df`` the analysis has
+    no curves for, reactors with reads before (after) the covered first (last)
+    read, e.g. after a time window was widened, and the covered reads brought
+    in line with ``df``. A trimmed reactor narrows its covered reads, so
+    widening the window again is noticed; added reactors and widened reads stay
+    uncovered until the analysis is run again. Reactors no longer in ``df`` are
+    dropped (their curves are removed by ``refresh``).
+    """
+    now = run_inputs(df)
+    added = [r for r in now if r not in covered]
+    widened, out = [], {}
+    for r, c in covered.items():
+        if r not in now:
+            continue
+        n = now[r]
+        if n["first"] < c["first"] or n["last"] > c["last"]:
+            widened.append(r)
+        out[r] = {
+            "first": max(c["first"], n["first"]),
+            "last": min(c["last"], n["last"]),
+        }
+    return added, widened, out
+
+
 def curve_id(reactor: str, start: float, end: float) -> str:
     """Identity of a curve: its reactor and full-precision boundaries, so moving a
     boundary by a few seconds gives a new id. Use ``segment_label`` for display."""

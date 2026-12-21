@@ -72,3 +72,48 @@ def test_comparative_plots_drop_stale_curves(monkeypatch):
     curves = plots.session_state["analysis_curves"]
     assert {c["reactor"] for c in curves.values()} == {"r1"}
     assert any("r2" in w.value for w in plots.warning)
+
+
+def test_widened_time_window_is_reported_until_rerun(monkeypatch):
+    app = _analysed_app(monkeypatch)
+    full = app.session_state["df_rolling"]
+    app.session_state["df_rolling"] = full.loc[6.0:]  # global window trimmed
+    app.run()
+    assert not app.exception
+    assert not any("widened" in w.value for w in app.warning)
+
+    app.session_state["df_rolling"] = full  # widened again
+    app.run()
+    assert not app.exception
+    assert any("widened" in w.value and "r1" in w.value for w in app.warning)
+    app.run()  # still reported
+    assert any("widened" in w.value for w in app.warning)
+
+    next(b for b in app.button if b.label == "Run Analysis").click().run()
+    assert not app.exception
+    assert not any("widened" in w.value for w in app.warning)
+
+
+def test_reactor_included_again_is_reported(monkeypatch):
+    app = _analysed_app(monkeypatch)
+    full = app.session_state["df_rolling"]
+    app.session_state["df_rolling"] = full[["r1"]]
+    app.run()
+    app.session_state["df_rolling"] = full
+    app.run()
+    assert not app.exception
+    assert any("Reactors not in the last analysis: r2" in w.value for w in app.warning)
+
+
+def test_changed_dilution_events_file_clears_stored_analysis(monkeypatch):
+    app = _analysed_app(monkeypatch)
+    app.session_state["analysis_events_key"] = "key of the old file"
+    app.session_state["turbidostat_meta_upload_bytes"] = None  # restored session
+    app.run()
+    assert "analysis_curves" in app.session_state
+
+    app.session_state["turbidostat_meta_upload_bytes"] = b"timestamp,unit\n"
+    app.run()
+    assert not app.exception
+    assert "analysis_curves" not in app.session_state
+    assert any("dilution events file changed" in i.value for i in app.info)

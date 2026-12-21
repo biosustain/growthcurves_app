@@ -35,6 +35,7 @@ from growthcurves_options import (
 from plots import plot_dilution_overview
 from ui_components import (
     drop_stale_analysis,
+    store_run_inputs,
     page_header_with_help,
     show_warning_to_upload_data,
 )
@@ -1165,6 +1166,7 @@ if run:
         analysis_dilutions=dilutions,
         analysis_curve=None,
     )
+    store_run_inputs(df_rolling, mode)
 
 if ss.get("analysis_curves") is None:
     st.stop()
