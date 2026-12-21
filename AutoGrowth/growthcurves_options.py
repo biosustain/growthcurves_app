@@ -166,7 +166,8 @@ def _ui_method_params_upload_style(
                     "Raises the minimum window size so each window spans at least "
                     "this time, whatever the read interval. With reads every 30 s, "
                     "5 points span only 2 minutes and μmax follows the noise. "
-                    "0 uses the points only."
+                    "Windows (and curves) shorter than this are not fitted: such "
+                    "curves are reported as no growth. 0 uses the points only."
                 ),
                 key="batch_min_window_hours",
             )

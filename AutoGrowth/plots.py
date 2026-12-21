@@ -189,7 +189,7 @@ def plot_dilution_overview(
             continue
         fit_x += [*xy[0], None]
         fit_y += [*xy[1], None]
-        cs = curve_series(s, c["start"], c["end"])
+        cs = curve_series(s, c["start"], c["end"], c.get("start_inclusive"))
         cs = cs[(cs.index >= xy[0][0]) & (cs.index <= xy[0][-1])]
         if c["used_times"]:
             cs = cs.iloc[

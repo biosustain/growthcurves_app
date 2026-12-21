@@ -182,6 +182,7 @@ def _curve_data(cid: str) -> tuple[np.ndarray, np.ndarray]:
         pipeline.reactor_series(ss["df_rolling"], c["reactor"]),
         c["start"],
         c["end"],
+        c.get("start_inclusive"),
     )
     return s.index.to_numpy(float), s.to_numpy(float)
 
