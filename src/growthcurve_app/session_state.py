@@ -105,18 +105,15 @@ def build_session_state_zip(
     return buf.getvalue()
 
 
-def restore_session_state_from_zip(
-    session_state: MutableMapping[str, Any],
-    zip_bytes: bytes,
-) -> tuple[bool, list[str]]:
-    """Restore session state from a ZIP archive.
+def read_session_state_zip(zip_bytes: bytes) -> tuple[dict[str, Any] | None, list[str]]:
+    """Parse a session state ZIP into a dict of values without touching any state.
 
-    Returns a ``(restored, warnings)`` tuple where *restored* is ``True``
-    when at least one key was successfully written back and *warnings* is a
-    list of human-readable problem descriptions.
+    Returns ``(values, warnings)``. *values* is ``None`` if the archive is invalid,
+    any entry cannot be read, or nothing can be restored, so that callers never
+    apply a partial snapshot.
     """
     warnings: list[str] = []
-    restored = False
+    values: dict[str, Any] = {}
 
     try:
         zf_io = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
@@ -124,12 +121,12 @@ def restore_session_state_from_zip(
         warnings.append(
             "The uploaded file is not a valid ZIP archive — nothing restored."
         )
-        return False, warnings
+        return None, warnings
 
+    failed = False
     with zf_io as zf:
         names = set(zf.namelist())
 
-        # --- metadata.json ---------------------------------------------------
         if "metadata.json" not in names:
             warnings.append(
                 "metadata.json not found in ZIP — no scalar metadata restored."
@@ -137,42 +134,65 @@ def restore_session_state_from_zip(
         else:
             try:
                 raw = json.loads(zf.read("metadata.json").decode("utf-8"))
-                for key, val in raw.items():
-                    session_state[key] = _from_json_value(val)
-                restored = True
+                values.update({k: _from_json_value(v) for k, v in raw.items()})
             except Exception as exc:
+                failed = True
                 warnings.append(f"Failed to restore metadata: {exc}")
 
-        # --- dataframes/ -----------------------------------------------------
-        df_entries = [
-            n for n in names if n.startswith("dataframes/") and n.endswith(".csv")
-        ]
-        for entry in df_entries:
-            key = entry[len("dataframes/") : -len(".csv")]
-            try:
-                df = pd.read_csv(
-                    io.BytesIO(zf.read(entry)),
-                    index_col=0,
-                    parse_dates=True,
-                )
-                session_state[key] = df
-                restored = True
-            except Exception as exc:
-                warnings.append(f"Failed to restore DataFrame '{key}': {exc}")
+        for entry in sorted(names):
+            if entry.startswith("dataframes/") and entry.endswith(".csv"):
+                key = entry[len("dataframes/") : -len(".csv")]
+                try:
+                    values[key] = pd.read_csv(
+                        io.BytesIO(zf.read(entry)), index_col=0, parse_dates=True
+                    )
+                except Exception as exc:
+                    failed = True
+                    warnings.append(f"Failed to restore DataFrame '{key}': {exc}")
+            elif entry.startswith("files/") and entry.endswith(".bin"):
+                key = entry[len("files/") : -len(".bin")]
+                try:
+                    values[key] = zf.read(entry)
+                except Exception as exc:
+                    failed = True
+                    warnings.append(f"Failed to restore file '{key}': {exc}")
 
-        # --- files/ ----------------------------------------------------------
-        file_entries = [
-            n for n in names if n.startswith("files/") and n.endswith(".bin")
-        ]
-        for entry in file_entries:
-            key = entry[len("files/") : -len(".bin")]
-            try:
-                session_state[key] = zf.read(entry)
-                restored = True
-            except Exception as exc:
-                warnings.append(f"Failed to restore file '{key}': {exc}")
+    if failed:
+        warnings.append("The session state was left unchanged.")
+        return None, warnings
+    if not values:
+        warnings.append("Nothing was restored from the ZIP.")
+        return None, warnings
+    return values, warnings
 
-    return restored, warnings
+
+def restore_session_state_from_zip(
+    session_state: MutableMapping[str, Any],
+    zip_bytes: bytes,
+    clear: bool = False,
+) -> tuple[bool, list[str]]:
+    """Restore session state from a ZIP archive.
+
+    The archive is fully parsed before *session_state* is modified: if it is invalid
+    or any entry fails to load, the state is left untouched (also when *clear* is
+    set). Only a successfully read archive clears (if requested) and updates the
+    state.
+
+    Returns a ``(restored, warnings)`` tuple where *restored* is ``True``
+    when the state was updated and *warnings* is a list of human-readable
+    problem descriptions.
+    """
+    values, warnings = read_session_state_zip(zip_bytes)
+    if values is None:
+        return False, warnings
+    if clear:
+        session_state.clear()
+    for key, val in values.items():
+        session_state[key] = val
+    return True, warnings
+
+
+RESTORE_MESSAGES_KEY = "restore_session_state_messages"
 
 
 def render_restore_session_state_ui() -> None:
@@ -183,8 +203,12 @@ def render_restore_session_state_ui() -> None:
             "Upload a session state ZIP downloaded from the **Downloads** page "
             "to restore the session state for the analysis — including all data, "
             "preprocessing settings, and analysis results, but omitting the raw byte"
-            "data from file uploading."
+            "data from file uploading. The current session is only replaced if the "
+            "ZIP is read successfully."
         )
+        # messages of the restore before the last rerun
+        for warning in st.session_state.pop(RESTORE_MESSAGES_KEY, []):
+            st.warning(warning)
         session_zip_upload = st.file_uploader(
             "Upload session state ZIP",
             type=["zip"],
@@ -196,19 +220,19 @@ def render_restore_session_state_ui() -> None:
             key="restore_session_state_btn",
             type="primary",
         ):
-            if clear_session_state:
-                st.session_state.clear()
             with st.spinner("Restoring session state...", show_time=True):
                 restored, restore_warnings = restore_session_state_from_zip(
-                    st.session_state, session_zip_upload.getvalue()
+                    st.session_state,
+                    session_zip_upload.getvalue(),
+                    clear=clear_session_state,
                 )
-            for warning in restore_warnings:
-                st.warning(warning)
             if restored:
-                st.success("Session state restored successfully.")
+                # shown after the rerun (a message here would vanish at once)
+                st.session_state[RESTORE_MESSAGES_KEY] = restore_warnings
+                st.toast("Session state restored successfully.", icon="✅")
                 st.rerun()
-            elif not restore_warnings:
-                st.warning("Nothing was restored from the ZIP.")
+            for warning in restore_warnings:
+                st.error(warning)
 
 
 # endregion
