@@ -174,9 +174,13 @@ def test_refresh_refits_curves_whose_readings_changed(monkeypatch):
         trimmed, curves, fits, {"window_points": 5}
     )
 
-    assert (dropped, refitted) == ([], [r1])
+    r1_trimmed = pipeline.curve_id("r1", 5.0, 10.0)  # bounds follow the reads
+    assert (dropped, refitted) == ([], [r1_trimmed])
+    assert list(new) == [r1_trimmed, r2]
     assert fitted == [(5.0, 10.0, 9)]  # own window size kept
-    assert new[r1]["stats"] == {"mu_max": 11.0} and new[r1]["used_times"] is None
+    c = new[r1_trimmed]
+    assert (c["start"], c["end"]) == (5.0, 10.0)
+    assert c["stats"] == {"mu_max": 11.0} and c["used_times"] is None
     assert new[r2] == curves[r2] and new_fits[r2] is fits[r2]
     assert pipeline.changed_curves(trimmed, new) == []
 
@@ -227,7 +231,32 @@ def test_numeric_reactor_names_find_their_column(monkeypatch):
     trimmed = df.copy()
     trimmed.loc[t > 10, 1] = np.nan
     _, _, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
-    assert dropped == [] and refitted == [pipeline.curve_id("1", 0.0, 20.0)]
+    assert dropped == [] and refitted == [pipeline.curve_id("1", 0.0, 10.0)]
+
+
+def test_refresh_moves_curve_bounds_to_a_trimmed_global_window(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41)}, index=t)
+    curves, fits = pipeline.analyse(df, {}, {"r1": [(10.0, 11.0)]})
+    assert [(c["start"], c["end"]) for c in curves.values()] == [
+        (0.0, 10.0),
+        (11.0, 20.0),
+    ]
+
+    trimmed = df.loc[5.5:]  # global time window now starts at 5.5 h
+    new, new_fits, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
+
+    first = pipeline.curve_id("r1", 5.5, 10.0)
+    last = pipeline.curve_id("r1", 11.0, 20.0)
+    assert list(new) == [first, last] and set(new_fits) == {first, last}
+    assert (dropped, refitted) == ([], [first])
+    assert new[first]["start"] == 5.5
+    # the stored bounds match the windows of the current reads
+    t_now = pipeline.reactor_series(trimmed, "r1").index.to_numpy(float)
+    wins = pipeline.segments(t_now, [(10.0, 11.0)])
+    assert [pipeline.curve_id("r1", *w) for w in wins] == list(new)
+    assert pipeline.changed_curves(trimmed, new) == []
 
 
 def test_skip_segments_leaves_out_the_first_and_last_window():

@@ -72,6 +72,13 @@ def test_r1_curves_are_refitted_when_their_readings_change(monkeypatch):
 
     assert not app.exception
     curves = app.session_state["analysis_curves"]
+    assert r1 not in curves  # bounds follow the trimmed reads: new id
+    r1 = next(k for k, c in curves.items() if c["reactor"] == "r1")
+    reads = df["r1"].dropna()
+    assert (curves[r1]["start"], curves[r1]["end"]) == (
+        float(reads.index[0]),
+        float(reads.index[-1]),
+    )
     assert curves[r1]["stats"]["fit_t_min"] >= 2
     assert curves[r1]["stats"] != before
     assert curves[r1]["signature"] == pipeline.signature(

@@ -74,6 +74,12 @@ def drop_stale_analysis():
         ss["analysis_curves"], ss["analysis_fits"], _, _ = pipeline.refresh(
             df, curves, ss.get("analysis_fits") or {}, ss["analysis_options"]
         )
+    # curves trimmed at the edges of the run get new ids (order kept): keep the
+    # selected curve selected
+    kept = [k for k in curves if k not in stale]
+    renamed = dict(zip(kept, ss["analysis_curves"], strict=True))
+    if ss.get("analysis_curve") in renamed:
+        ss["analysis_curve"] = renamed[ss["analysis_curve"]]
     if not stale and not changed:
         return
     for k in [k for k in ss if str(k).startswith("an_")]:  # curve review widgets

@@ -221,28 +221,41 @@ def refresh(
     Curves ``df`` no longer covers are dropped. Curves whose readings changed are
     refitted on all their current readings with their own options (global options
     plus per-curve overrides); their lasso selection and manual edits are reset.
-    Curves without a signature get one. Returns new ``(curves, fits, dropped,
-    refitted)``.
+    Curves without a signature get one. A curve that starts before its reactor's
+    first reading (or ends after its last), e.g. after the time windows were
+    trimmed, starts (ends) at that reading instead, like the segments of the
+    current readings, and is keyed by its new ``curve_id``; the order is kept.
+    Returns new ``(curves, fits, dropped, refitted)``: ``dropped`` holds the old
+    ids, ``refitted`` the new ones.
     """
     dropped = stale_curves(df, curves)
     changed = set(changed_curves(df, curves))
-    out_curves, out_fits = {}, {}
+    out_curves, out_fits, refitted = {}, {}, []
     for k, c in curves.items():
         if k in dropped:
             continue
         reads = curve_reads(df, c)
-        c = {**c, "signature": signature(reads)}
+        t = reactor_series(df, c["reactor"]).index
+        start = max(float(c["start"]), float(t[0]))
+        end = min(float(c["end"]), float(t[-1]))
+        c = {**c, "start": start, "end": end, "signature": signature(reads)}
+        new_k = (
+            k
+            if (start, end) == (curves[k]["start"], curves[k]["end"])
+            else (curve_id(c["reactor"], start, end))
+        )
         if k in changed:
-            out_fits[k], c["stats"] = fit_curve(
+            out_fits[new_k], c["stats"] = fit_curve(
                 reads.index.to_numpy(float),
                 reads.to_numpy(float),
                 {**options, **c["params"]},
             )
             c["used_times"] = None
+            refitted.append(new_k)
         elif k in fits:
-            out_fits[k] = fits[k]
-        out_curves[k] = c
-    return out_curves, out_fits, dropped, sorted(changed, key=list(curves).index)
+            out_fits[new_k] = fits[k]
+        out_curves[new_k] = c
+    return out_curves, out_fits, dropped, refitted
 
 
 def curve_id(reactor: str, start: float, end: float) -> str:
