@@ -5,6 +5,7 @@ import streamlit as st
 from ui_components import render_markdown
 
 import growthcurve_app
+from growthcurve_app.settings_preset import keep_settings
 from growthcurve_app.styling import (
     card_containers,
     green_gradient,
@@ -87,6 +88,10 @@ st.session_state.setdefault("df_raw_od_data", None)
 
 st.session_state["DEFAULT_XLABEL_TPS"] = "Timepoints (rounded)"
 st.session_state["DEFAULT_XLABEL_REL"] = "Elapsed time (hours)"
+
+# Keep the settings widgets' values between pages: Streamlit drops the state of a
+# widget that is not rendered (e.g. on another page) unless it is set by the app.
+keep_settings(st.session_state)
 
 
 # function creating the about page from a markdown file

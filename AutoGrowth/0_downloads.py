@@ -56,6 +56,9 @@ SNAPSHOT_EXCLUDE_KEYS = frozenset(
         "review_prev",  # buttons cannot be restored
         "review_next",
         "reactor_selector::plate_painter",  # component state cannot be restored
+        "settings_preset_upload",  # file-uploader widget state
+        "load_settings_preset",  # button
+        "download_settings_preset",  # button
     }
 )
 

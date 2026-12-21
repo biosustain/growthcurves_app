@@ -363,6 +363,7 @@ def plot_derivative_metric(
     gs: dict | None = None,
     mu_method: str = "savgol",
     window_h: float | None = 1.0,
+    show_od: bool = False,
 ):
     """Plot either dN/dt or μ (specific growth rate) for a well.
 
@@ -382,6 +383,8 @@ def plot_derivative_metric(
             median read spacing (at least 5 reads). None uses ``sg_window`` reads.
         gs: Growth statistics dictionary (optional). If provided with _used_fit_times,
             only the lasso-selected data points will be used for calculation.
+        show_od: Also plot the OD reads (all reads of the curve) in grey on a
+            second y-axis.
     """
     # Validate metric
     if metric not in ["dndt", "mu"]:
@@ -397,15 +400,18 @@ def plot_derivative_metric(
 
     # Full time range for the x-axis, before any filtering
     x_range = [float(t_raw.min()), float(t_raw.max())]
+    t_all, y_all = t_raw, y_raw
 
     # Filter to lasso-selected points if available
     gs = gs or {}
     used_times = gs.get("_used_fit_times")
     if used_times is not None and len(used_times) > 0:
-        diffs = np.abs(t_raw[:, None] - np.asarray(used_times, dtype=float))
-        used_mask = (diffs < 0.01).any(axis=1)
-        t_raw = t_raw[used_mask]
-        y_raw = y_raw[used_mask]
+        # at most half the read spacing, so unselected neighbours stay out
+        used_idx = np.sort(
+            _match_selected_times(t_raw, np.asarray(used_times, dtype=float))
+        )
+        t_raw = t_raw[used_idx]
+        y_raw = y_raw[used_idx]
 
     # Drop non-finite reads; μ = (dN/dt) / N also needs N > 0, as a baseline-
     # corrected OD at or below zero flips its sign or blows it up
@@ -615,4 +621,34 @@ def plot_derivative_metric(
         showlegend=True,
         legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1),
     )
+    if show_od:
+        _add_od_axis(fig, t_all, y_all, well)
     return fig
+
+
+def _add_od_axis(fig: go.Figure, t: np.ndarray, y: np.ndarray, well: str):
+    """OD reads as grey markers on a second y-axis (right), behind the lines."""
+    fig.add_trace(
+        go.Scatter(
+            x=t,
+            y=y,
+            mode="markers",
+            marker=dict(size=4, color="rgba(120, 120, 120, 0.35)"),
+            name="OD",
+            yaxis="y2",
+            hovertemplate=f"Well={well}<br>Time=%{{x:.2f}} hours<br>OD=%{{y:.4f}}<extra></extra>",
+        )
+    )
+    # draw the OD first, so the μ / dN/dt lines stay on top
+    fig.data = (fig.data[-1], *fig.data[:-1])
+    fig.update_layout(
+        yaxis2=dict(
+            title="OD",
+            tickformat=".2f",
+            overlaying="y",
+            side="right",
+            showgrid=False,
+            zeroline=False,
+        ),
+        margin=dict(r=60),
+    )

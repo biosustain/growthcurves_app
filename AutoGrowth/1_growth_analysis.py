@@ -12,9 +12,17 @@ Session state
 - analysis_fits: {curve id: fit result}; refitted on demand if missing.
 - analysis_options: options of the last run.
 - analysis_dilutions: {reactor: [(peak, end) hours]} or None for batch data.
+- analysis_saved_options: {"batch" | "dilutions": {batch_* widget key: value}},
+  the curve analysis parameters last set without and with dilutions (uploaded
+  events and automatic detection share theirs).
+- The dilution and curve analysis settings are kept between pages by the entry
+  point (``settings_preset.keep_settings``).
+- analysis_events_seen: fingerprint of the last dilution events file that set
+  the dilution mode to the uploaded events (see ``_default_to_events``).
 - an_*__{curve id}: widget state of the review controls of one curve.
 """
 
+import hashlib
 from io import BytesIO
 
 import check_fit_plots
@@ -32,6 +40,7 @@ from ui_components import (
     drop_stale_analysis,
     page_header_with_help,
     show_warning_to_upload_data,
+    store_run_inputs,
 )
 
 from growthcurve_app import analyze, pipeline
@@ -52,6 +61,7 @@ QC_DEFAULTS = {
         min_od_increase=0.5,
         min_growth_rate=0.01,
         min_fold=1.5,
+        min_window_hours=0.0,
     ),
     "dilutions": dict(
         min_data_points=10,
@@ -59,6 +69,8 @@ QC_DEFAULTS = {
         min_od_increase=0.02,
         min_growth_rate=0.01,
         min_fold=1.1,
+        # dense turbidostat reads: a few-minute window follows the noise
+        min_window_hours=0.5,
     ),
 }
 QC_WIDGET_KEYS = [f"batch_{k}" for k in QC_DEFAULTS["batch"]]
@@ -78,6 +90,10 @@ REFIT_INPUTS = {
     ),
     "min_data_points": ("Min data points", dict(min_value=1, step=1)),
     "window_points": ("Min. window size (points)", dict(min_value=3, step=1)),
+    "min_window_hours": (
+        "Min. window duration (hours)",
+        dict(min_value=0.0, step=0.05, format="%.2f"),
+    ),
     "smooth_mode": (
         "Spline smoothing (0 = automatic)",
         dict(min_value=0.0, step=0.1, format="%g"),
@@ -107,24 +123,43 @@ def _key(name: str, cid: str) -> str:
     return f"an_{name}__{cid}"
 
 
-def _keep(*keys):
-    """Keep widget values when navigating between pages."""
-    for k in keys:
-        if k in ss:
-            ss[k] = ss[k]
-
-
 def _clear_curve_widgets():
     for k in [k for k in ss if str(k).startswith("an_")]:
         del ss[k]
 
 
 def _on_mode_change():
-    """Let the no-growth checks take the defaults of the new mode."""
+    """Restore the curve analysis parameters last set for batch or dilution data,
+    or let the no-growth checks take the defaults of the new mode."""
     if ss.get("analysis_dilution_mode") is None:  # pill clicked off
         ss["analysis_dilution_mode"] = "none"
     for k in QC_WIDGET_KEYS:
         ss.pop(k, None)
+    saved = ss.get("analysis_saved_options", {}).get(_mode(), {})
+    ss.update({k: v for k, v in saved.items() if str(k).startswith("batch_")})
+
+
+def _default_to_events():
+    """Split at the uploaded dilution events by default: a newly uploaded events
+    file selects them, once per file, so another choice made afterwards is
+    kept. Without an events file the default is no dilutions."""
+    data = ss.get("turbidostat_meta_upload_bytes")
+    if data is None:
+        ss.setdefault("analysis_dilution_mode", "none")
+        return
+    seen = hashlib.sha1(bytes(data)).hexdigest()
+    if ss.get("analysis_events_seen") == seen:
+        return
+    ss["analysis_events_seen"] = seen
+    if ss.get("analysis_dilution_mode") != "events":
+        ss["analysis_dilution_mode"] = "events"
+        _on_mode_change()
+
+
+def _save_options():
+    """Remember the curve analysis parameters for batch or dilution data."""
+    saved = ss.setdefault("analysis_saved_options", {})
+    saved[_mode()] = {k: ss[k] for k in ss if str(k).startswith("batch_")}
 
 
 def _mode() -> str:
@@ -162,14 +197,18 @@ def _params(cid: str) -> dict:
 
 def _refit_inputs() -> list[str]:
     """REFIT_INPUTS that apply to the model: the method parameter only for its own."""
-    method = {"sliding_window": "window_points", "spline": "smooth_mode"}
-    own = method.get(ss["analysis_options"]["selected_model"])
-    return [n for n in REFIT_INPUTS if n not in method.values() or n == own]
+    method = {
+        "sliding_window": ("window_points", "min_window_hours"),
+        "spline": ("smooth_mode",),
+    }
+    own = method.get(ss["analysis_options"]["selected_model"], ())
+    specific = {n for names in method.values() for n in names}
+    return [n for n in REFIT_INPUTS if n not in specific or n in own]
 
 
 def _reset_refit_inputs(cid: str, params: dict):
     for name in _refit_inputs():
-        v = params[name]
+        v = params.get(name, 0.0)  # min_window_hours: absent in older sessions
         if name == "smooth_mode":
             v = analyze.smooth_to_number(v)
         ss[_key(name, cid)] = int(v) if name in INT_PARAMS else float(v)
@@ -221,6 +260,20 @@ def _fit_data(cid):
 def _on_reanalyse(cid):
     t, y, used = _fit_data(cid)
     _refit(cid, t, y, _params(cid), used)
+
+
+def _on_reanalyse_reactor(cid):
+    """Re-analyse every window of the curve's reactor with the popover values
+    of this curve (each keeps its lasso selection)."""
+    params = _params(cid)
+    reactor = ss["analysis_curves"][cid]["reactor"]
+    for k, c in list(ss["analysis_curves"].items()):
+        if c["reactor"] != reactor:
+            continue
+        if k != cid:
+            _reset_refit_inputs(k, params)
+        t, y, used = _fit_data(k)
+        _refit(k, t, y, params, used)
 
 
 def _on_defaults(cid):
@@ -572,6 +625,24 @@ def _dilutions(mode: str, df: pd.DataFrame) -> dict | None:
     return cuts
 
 
+def _adjust_dilutions(df: pd.DataFrame, dilutions: dict) -> dict:
+    """Drops widened by the margin of Step 1, then the first / last window left
+    out if chosen."""
+    margin = int(ss.get("analysis_drop_margin", 0) or 0)
+    first, last = bool(ss.get("analysis_skip_first")), bool(
+        ss.get("analysis_skip_last")
+    )
+    out = {}
+    for r in df.columns:
+        t = pipeline.reactor_series(df, r).index.to_numpy(float)
+        drops = pipeline.widen_drops(t, dilutions.get(str(r), ()), margin)
+        if t.size >= 2 and (first or last):
+            drops = pipeline.skip_segments(t, drops, first=first, last=last)
+        if drops or str(r) in dilutions:
+            out[str(r)] = drops
+    return out
+
+
 # --- review ----------------------------------------------------------------------------
 @st.fragment
 def review_and_results(df: pd.DataFrame):
@@ -610,11 +681,24 @@ def review_and_results(df: pd.DataFrame):
         cid = ss["analysis_curve"]
         c = curves[cid]
         t, y = _curve_data(cid)
-        if cid not in fits and not analyze.is_bad_fit(c["stats"]):
-            # e.g. after restoring a saved session: fits are not saved
-            fits[cid], _ = pipeline.fit_curve(
-                *_fit_data(cid)[:2], {**options, **c["params"]}
-            )
+        # Fits are not saved with a session: refit the missing ones shown here,
+        # the selected curve and, for the whole-run plot, its reactor's other curves
+        shown = (
+            [k for k, v in curves.items() if v["reactor"] == c["reactor"]]
+            if dilutions is not None
+            else [cid]
+        )
+        missing = [
+            k
+            for k in shown
+            if k not in fits and not analyze.is_bad_fit(curves[k]["stats"])
+        ]
+        if missing:
+            with st.spinner("Refitting curves of the restored session..."):
+                for k in missing:
+                    fits[k], _ = pipeline.fit_curve(
+                        *_fit_data(k)[:2], {**options, **curves[k]["params"]}
+                    )
         if _key("phase", cid) not in ss:
             _sync_controls(cid, t, y)
             _reset_refit_inputs(cid, {**options, **c["params"]})
@@ -708,7 +792,17 @@ def review_and_results(df: pd.DataFrame):
                             ("tangent", "Tangent line at max growth", False),
                             ("fitted_model", "Fitted model curve", True),
                             ("dndt_plot", "dN/dt plot", False),
-                            ("mu_plot", "Specific growth rate (μ) plot", False),
+                            # shown by default for batch curves (μ over time)
+                            (
+                                "mu_plot",
+                                "Specific growth rate (μ) plot",
+                                dilutions is None,
+                            ),
+                            (
+                                "od_in_derivative",
+                                "OD on a second axis of dN/dt and μ",
+                                True,
+                            ),
                         ]
                     }
                     show["window_h"] = st.number_input(
@@ -735,6 +829,13 @@ def review_and_results(df: pd.DataFrame):
                 st.container(border=True).error(f"**No Growth:** {reason}")
             else:
                 st.container(border=True).success("**Growth Detected**")
+                if stats.get("umax_window_at_edge"):
+                    st.warning(
+                        "The μmax window touches the start or end of the curve: "
+                        "check it, e.g. leave out more reads around the dilutions "
+                        "or set a longer minimum window duration.",
+                        icon=":material/warning:",
+                    )
         with tables_col:
             stats_col, params_col = st.columns(2)
             with stats_col.popover(
@@ -830,6 +931,19 @@ def _review_controls(cid: str, t: np.ndarray, y: np.ndarray):
             on_click=_on_defaults,
             args=(cid,),
         )
+        if ss["analysis_dilutions"] is not None:
+            st.button(
+                "Re-analyse all windows of this reactor",
+                width="stretch",
+                key=_key("reanalyse_reactor", cid),
+                on_click=_on_reanalyse_reactor,
+                args=(cid,),
+                help=(
+                    "Use these settings (e.g. the window size) for every window of "
+                    "the reactor. Lasso selections are kept; phase and max OD edits "
+                    "are reset."
+                ),
+            )
     if ss["analysis_dilutions"] is not None:
         reactor = ss["analysis_curves"][cid]["reactor"]
         col3.button(
@@ -909,6 +1023,7 @@ def _plots(cid, well, t, y, log_scale, show):
                     gs=gs,
                     mu_method=mu_method,
                     window_h=show["window_h"],
+                    show_od=show["od_in_derivative"],
                 ),
                 width="stretch",
             )
@@ -960,13 +1075,11 @@ if df_rolling is None:
     show_warning_to_upload_data()
     st.stop()
 
-_keep("analysis_dilution_mode", "analysis_detection_k")
-
 with st.container(border=True, key="card_analysis_1"):
     st.header("Step 1. Configure and Run Analysis")
     st.subheader("Set dilution detection")
     has_events = ss.get("turbidostat_meta_upload_bytes") is not None
-    ss.setdefault("analysis_dilution_mode", "none")
+    _default_to_events()
     mode = st.pills(
         "Split each reactor at its dilutions",
         list(DILUTION_MODES),
@@ -1008,29 +1121,61 @@ with st.container(border=True, key="card_analysis_1"):
             ),
         )
 
+    if mode != "none":
+        ss.setdefault("analysis_drop_margin", 3)
+        st.number_input(
+            "Reads left out before and after each dilution",
+            min_value=0,
+            max_value=50,
+            step=1,
+            key="analysis_drop_margin",
+            help=(
+                "Widens each dilution by this many reads on both sides, so reads "
+                "disturbed by pumping and mixing are left out of the windows. 0 "
+                "leaves out only the reads where OD falls."
+            ),
+        )
+        skip_first_col, skip_last_col = st.columns(2)
+        skip_first_col.checkbox(
+            "Skip the first window of each reactor",
+            key="analysis_skip_first",
+            help=(
+                "Leave out the reads before the first dilution, e.g. the batch phase "
+                "before the turbidostat starts. Like deleting the window in Step 2; "
+                "a reactor's only window is kept."
+            ),
+        )
+        skip_last_col.checkbox(
+            "Skip the last window of each reactor",
+            key="analysis_skip_last",
+            help=(
+                "Leave out the reads after the last dilution, e.g. an unfinished "
+                "window at the end of the run. Like deleting the window in Step 2; "
+                "a reactor's only window is kept."
+            ),
+        )
+
     st.divider()
     st.subheader("Set curve analysis parameters")
-    saved = ss.setdefault("analysis_saved_options", {})
-    defaults = {**QC_DEFAULTS[_mode()], **saved.get(_mode(), {})}
+    defaults = QC_DEFAULTS[_mode()]
     options = render_upload_style_analysis_options(
         min_window_points=3,
         max_window_points=500,
-        default_window_points=defaults.get("window_points", 5),
         min_data_points_default=defaults["min_data_points"],
         min_signal_to_noise_default=defaults["min_signal_to_noise"],
         min_od_increase_default=defaults["min_od_increase"],
         min_growth_rate_default=defaults["min_growth_rate"],
         min_fold_default=defaults["min_fold"],
-        default_smooth=analyze.smooth_to_number(defaults.get("smooth_mode", "auto")),
+        default_window_hours=defaults["min_window_hours"],
     )
-    saved[_mode()] = {
-        k: options[k] for k in [*QC_DEFAULTS["batch"], "window_points", "smooth_mode"]
-    }
+    _save_options()
     render_parameter_calculation_table_upload_style(options)
     run = st.button("Run Analysis", type="primary", width="stretch")
 
 if run:
     dilutions = _dilutions(mode, df_rolling)
+    if dilutions is not None:
+        dilutions = _adjust_dilutions(df_rolling, dilutions)
     with st.spinner("Fitting curves...", show_time=True):
         curves, fits = pipeline.analyse(df_rolling, options, dilutions)
     _clear_curve_widgets()
@@ -1041,6 +1186,7 @@ if run:
         analysis_dilutions=dilutions,
         analysis_curve=None,
     )
+    store_run_inputs(df_rolling, mode)
 
 if ss.get("analysis_curves") is None:
     st.stop()

@@ -50,6 +50,94 @@ def plot_reads(
     return style_info_axes(fig)
 
 
+def plot_calibration(s: pd.Series, anchors: dict, title: str = "") -> go.Figure:
+    """OD calibration of one reactor: left, the uncalibrated reads with the reads
+    of each endpoint window (orange) and their medians; right, the linear map from
+    measured to calibrated OD through the two anchors (medians -> target ODs)."""
+    s = s.dropna()
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        column_widths=[0.62, 0.38],
+        horizontal_spacing=0.12,
+        subplot_titles=("Reads used as endpoints", "Measured → calibrated OD"),
+    )
+    fig.add_trace(
+        go.Scattergl(
+            x=s.index,
+            y=s.to_numpy(),
+            mode="markers",
+            marker=dict(size=4, color=INFO_POINTS),
+            hovertemplate="Time=%{x:.2f} h<br>OD=%{y:.4f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    for end in ("start", "end"):
+        idx = anchors[f"{end}_index"]
+        pts = s.reindex(idx)
+        fig.add_trace(
+            go.Scatter(
+                x=pts.index,
+                y=pts.to_numpy(),
+                mode="markers",
+                marker=dict(size=8, color=INFO_ACCENT),
+                hovertemplate=f"{end} window<br>Time=%{{x:.2f}} h<br>OD=%{{y:.4f}}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[float(min(idx)), float(max(idx))],
+                y=[anchors[f"source_{end}"]] * 2,
+                mode="lines",
+                line=dict(color=INFO_ACCENT, width=3),
+                hovertemplate=f"{end} median=%{{y:.4f}}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+    lo, hi = float(s.min()), float(s.max())
+    x = np.array([lo, hi])
+    y = anchors["target_start"] + (x - anchors["source_start"]) * anchors["slope"]
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=y,
+            mode="lines",
+            line=dict(color=INFO_CURVE, width=2),
+            hovertemplate="measured=%{x:.4f}<br>calibrated=%{y:.4f}<extra></extra>",
+        ),
+        row=1,
+        col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[anchors["source_start"], anchors["source_end"]],
+            y=[anchors["target_start"], anchors["target_end"]],
+            mode="markers+text",
+            text=[
+                f"target {anchors['target_start']:g}",
+                f"target {anchors['target_end']:g}",
+            ],
+            textposition=["bottom right", "top left"],
+            marker=dict(size=9, color=INFO_ACCENT),
+            hovertemplate="median=%{x:.4f}<br>target=%{y:.4f}<extra></extra>",
+        ),
+        row=1,
+        col=2,
+    )
+    fig.update_layout(
+        title=title, height=360, showlegend=False, margin=dict(l=60, r=20, t=60, b=50)
+    )
+    fig.update_xaxes(title="Time (hours)", row=1, col=1)
+    fig.update_yaxes(title="Measured OD", row=1, col=1)
+    fig.update_xaxes(title="Measured OD", row=1, col=2)
+    fig.update_yaxes(title="Calibrated OD", row=1, col=2)
+    return style_info_axes(fig)
+
+
 def _umax_points(curves, key: str) -> np.ndarray:
     """(time_at_umax, stats[key]) of each curve where both are finite, as (n, 2)."""
     pts = [(c["stats"].get("time_at_umax"), c["stats"].get(key)) for c in curves]

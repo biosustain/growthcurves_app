@@ -136,3 +136,230 @@ def test_stale_curves_are_those_the_data_no_longer_covers():
         "trimmed": {"reactor": "r2", "start": 12.0, "end": 20.0},
     }
     assert pipeline.stale_curves(df, curves) == ["excluded", "trimmed"]
+
+
+def test_stale_curves_need_two_readings_in_the_segment():
+    t = np.linspace(0, 10, 11)
+    df = pd.DataFrame({"r1": np.ones(11)}, index=t)
+    curves = {"one_read": {"reactor": "r1", "start": 9.5, "end": 10.0}}
+    assert pipeline.stale_curves(df, curves) == ["one_read"]
+
+
+def _fake_fits(monkeypatch):
+    fitted = []
+
+    def fit_curve(t, y, options):
+        fitted.append((float(t[0]), float(t[-1]), options.get("window_points")))
+        return {"fit": True}, {"mu_max": float(len(t))}
+
+    monkeypatch.setattr(pipeline, "fit_curve", fit_curve)
+    return fitted
+
+
+def test_refresh_refits_curves_whose_readings_changed(monkeypatch):
+    fitted = _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41), "r2": np.ones(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {"window_points": 5})
+    r1, r2 = (pipeline.curve_id(r, 0.0, 20.0) for r in ("r1", "r2"))
+    curves[r1]["params"] = {"window_points": 9}
+    curves[r1]["used_times"] = [1.0, 2.0, 3.0]
+    fitted.clear()
+
+    # r1 trimmed to 5-10 h (stays in the same segment); r2 unchanged
+    trimmed = df.copy()
+    trimmed.loc[(t < 5) | (t > 10), "r1"] = np.nan
+    assert pipeline.changed_curves(trimmed, curves) == [r1]
+    new, new_fits, dropped, refitted = pipeline.refresh(
+        trimmed, curves, fits, {"window_points": 5}
+    )
+
+    r1_trimmed = pipeline.curve_id("r1", 5.0, 10.0)  # bounds follow the reads
+    assert (dropped, refitted) == ([], [r1_trimmed])
+    assert list(new) == [r1_trimmed, r2]
+    assert fitted == [(5.0, 10.0, 9)]  # own window size kept
+    c = new[r1_trimmed]
+    assert (c["start"], c["end"]) == (5.0, 10.0)
+    assert c["stats"] == {"mu_max": 11.0} and c["used_times"] is None
+    assert new[r2] == curves[r2] and new_fits[r2] is fits[r2]
+    assert pipeline.changed_curves(trimmed, new) == []
+
+
+def test_refresh_notices_other_readings_with_the_same_times(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41)}, index=t)
+    curves, _ = pipeline.analyse(df, {})
+    assert pipeline.changed_curves(df * 1.01, curves) == list(curves)
+
+
+def test_signatures_survive_a_csv_round_trip_and_old_sessions_get_one(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.random.default_rng(0).random(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {})
+    restored = pd.read_csv(pd.io.common.StringIO(df.to_csv()), index_col=0)
+    assert pipeline.changed_curves(restored, curves) == []
+
+    old = {
+        k: {kk: v for kk, v in c.items() if kk != "signature"}
+        for k, c in curves.items()
+    }
+    assert pipeline.changed_curves(df, old) == []
+    new, _, _, refitted = pipeline.refresh(df, old, fits, {})
+    assert refitted == [] and all(c["signature"] for c in new.values())
+
+
+def test_a_drop_over_all_reads_leaves_no_segment():
+    t = np.linspace(0, 10, 11)
+    assert pipeline.segments(t, [(-1.0, 11.0)]) == []
+    assert pipeline.segments(t, [(0.0, 10.0)]) == []
+    # later drops do not bring a segment back
+    assert pipeline.segments(t, [(0.0, 10.0), (4.0, 5.0)]) == []
+
+
+def test_numeric_reactor_names_find_their_column(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({1: np.linspace(0.1, 1, 41), 2: np.ones(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {})
+    assert {c["reactor"] for c in curves.values()} == {"1", "2"}
+    assert pipeline.stale_curves(df, curves) == []
+    assert pipeline.changed_curves(df, curves) == []
+    assert pipeline.reactor_series(df, "1").equals(df[1])
+
+    trimmed = df.copy()
+    trimmed.loc[t > 10, 1] = np.nan
+    _, _, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
+    assert dropped == [] and refitted == [pipeline.curve_id("1", 0.0, 10.0)]
+
+
+def test_refresh_moves_curve_bounds_to_a_trimmed_global_window(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41)}, index=t)
+    curves, fits = pipeline.analyse(df, {}, {"r1": [(10.0, 11.0)]})
+    assert [(c["start"], c["end"]) for c in curves.values()] == [
+        (0.0, 10.0),
+        (11.0, 20.0),
+    ]
+
+    trimmed = df.loc[5.5:]  # global time window now starts at 5.5 h
+    new, new_fits, dropped, refitted = pipeline.refresh(trimmed, curves, fits, {})
+
+    first = pipeline.curve_id("r1", 5.5, 10.0)
+    last = pipeline.curve_id("r1", 11.0, 20.0)
+    assert list(new) == [first, last] and set(new_fits) == {first, last}
+    assert (dropped, refitted) == ([], [first])
+    assert new[first]["start"] == 5.5
+    # the stored bounds match the windows of the current reads
+    t_now = pipeline.reactor_series(trimmed, "r1").index.to_numpy(float)
+    wins = pipeline.segments(t_now, [(10.0, 11.0)])
+    assert [pipeline.curve_id("r1", *w) for w in wins] == list(new)
+    assert pipeline.changed_curves(trimmed, new) == []
+
+
+def test_skip_segments_leaves_out_the_first_and_last_window():
+    t = np.arange(0, 10.01, 0.5)
+    drops = [(3.0, 4.0), (6.0, 6.5)]
+    assert pipeline.segments(t, drops) == [(0.0, 3.0), (4.0, 6.0), (6.5, 10.0)]
+    first = pipeline.skip_segments(t, drops, first=True)
+    assert pipeline.segments(t, first) == [(4.0, 6.0), (6.5, 10.0)]
+    last = pipeline.skip_segments(t, drops, last=True)
+    assert pipeline.segments(t, last) == [(0.0, 3.0), (4.0, 6.0)]
+    both = pipeline.skip_segments(t, drops, first=True, last=True)
+    assert pipeline.segments(t, both) == [(4.0, 6.0)]
+    # the only remaining window is kept
+    assert pipeline.segments(t, pipeline.skip_segments(t, [], first=True)) == [
+        (0.0, 10.0)
+    ]
+    one = pipeline.skip_segments(t, [(3.0, 4.0)], first=True, last=True)
+    assert pipeline.segments(t, one) == [(4.0, 10.0)]
+
+
+def test_widen_drops_leaves_out_reads_next_to_each_dilution():
+    t = np.arange(0, 10.01, 0.5)
+    assert pipeline.widen_drops(t, [(3.0, 4.0)], 0) == [(3.0, 4.0)]
+    assert pipeline.widen_drops(t, [(3.0, 4.0)], 2) == [(2.0, 5.0)]
+    # clamped to the reads, overlapping drops merge, drops between reads widen
+    assert pipeline.widen_drops(t, [(0.5, 1.0), (9.0, 9.5)], 3) == [
+        (0.0, 2.5),
+        (7.5, 10.0),
+    ]
+    assert pipeline.widen_drops(t, [(3.0, 4.0), (5.5, 6.0)], 2) == [(2.0, 7.0)]
+    assert pipeline.widen_drops(t, [(3.2, 3.7)], 1) == [(2.5, 4.5)]
+    assert pipeline.segments(t, pipeline.widen_drops(t, [(3.0, 4.0)], 1)) == [
+        (0.0, 2.5),
+        (4.5, 10.0),
+    ]
+
+
+def test_window_points_span_the_minimum_window_duration():
+    dense = np.arange(0, 3, 30 / 3600)  # a read every 30 s
+    sparse = np.arange(0, 20, 5 / 60)  # every 5 min
+    opts = {"window_points": 5}
+    assert pipeline.window_points_for(dense, opts) == 5
+    assert pipeline.window_points_for(dense, {**opts, "min_window_hours": 0.5}) == 61
+    assert pipeline.window_points_for(sparse, {**opts, "min_window_hours": 0.25}) == 5
+    assert pipeline.window_points_for(sparse, {**opts, "min_window_hours": 0.5}) == 7
+    assert pipeline.window_points_for(dense[:20], {**opts, "min_window_hours": 1}) == 20
+
+
+def test_min_window_hours_keeps_mu_max_off_short_noise_bursts():
+    rng = np.random.default_rng(3)
+    t = np.arange(0, 2.5, 30 / 3600)
+    y = 0.05 * np.exp(0.3 * t) * (1 + 0.02 * rng.standard_normal(t.size))
+    opts = dict(
+        selected_model="sliding_window",
+        lag_cutoff=0.15,
+        exp_cutoff=0.15,
+        phase_boundary_method="threshold",
+        window_points=5,
+        min_data_points=10,
+        min_signal_to_noise=0.0,
+        min_od_increase=0.0,
+        min_growth_rate=0.0,
+        min_fold=1.0,
+    )
+    _, short = pipeline.fit_curve(t, y, opts)
+    _, long = pipeline.fit_curve(t, y, {**opts, "min_window_hours": 0.5})
+    assert long["window_points"] == 61
+    assert abs(long["mu_max"] - 0.3) < abs(short["mu_max"] - 0.3)
+    assert abs(long["mu_max"] - 0.3) < 0.1
+
+
+def test_umax_window_at_the_edge_is_flagged():
+    t = np.arange(0, 2.01, 0.1)
+    sw = {"model_name": "sliding_window"}
+    assert pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": 1.0, "fit_t_max": 2.0})
+    assert pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": 0.0, "fit_t_max": 0.5})
+    assert not pipeline.umax_window_at_edge(
+        t, {**sw, "fit_t_min": 0.5, "fit_t_max": 1.5}
+    )
+    assert not pipeline.umax_window_at_edge(
+        t, {"model_name": "spline", "fit_t_min": 0.0, "fit_t_max": 2.0}
+    )
+    assert not pipeline.umax_window_at_edge(t, {**sw, "fit_t_min": None})
+
+
+def test_input_changes_notice_added_reactors_and_widened_reads():
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.ones(41), 2: np.ones(41)}, index=t)
+    covered = pipeline.run_inputs(df)
+    assert covered == {
+        "r1": {"first": 0.0, "last": 20.0},
+        "2": {"first": 0.0, "last": 20.0},
+    }
+    assert pipeline.input_changes(covered, df) == ([], [], covered)
+
+    # trimmed to 6-20 h and reactor 2 excluded: nothing uncovered, bounds narrow
+    trimmed = df.loc[6.0:, ["r1"]]
+    added, widened, covered = pipeline.input_changes(covered, trimmed)
+    assert (added, widened) == ([], [])
+    assert covered == {"r1": {"first": 6.0, "last": 20.0}}
+
+    # widened again and reactor 2 included again: both stay uncovered
+    for _ in range(2):
+        added, widened, covered = pipeline.input_changes(covered, df)
+        assert (added, widened) == (["2"], ["r1"])
+        assert covered == {"r1": {"first": 6.0, "last": 20.0}}

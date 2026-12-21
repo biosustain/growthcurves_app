@@ -1,14 +1,16 @@
 import numbers
 
-import growthcurves as gc
 import pandas as pd
 import streamlit as st
-from plots import plot_reads
+from plots import plot_calibration, plot_reads
 from process_data import (
     DEFAULT_OD_ADJUSTMENT_WINDOW,
     REQUIRED_COLUMNS,
     REQUIRED_COLUMNS_NAME_MAP,
     apply_linear_adjustments,
+    calibration_anchors,
+    calibration_targets,
+    detect_outliers_column,
     process_chibio_data,
     process_od_pioreactor,
     read_od_adjustment_table,
@@ -18,6 +20,7 @@ from ui_components import page_header_with_help
 
 import growthcurve_app
 from growthcurve_app.session_state import render_restore_session_state_ui
+from growthcurve_app.settings_preset import render_settings_preset_ui
 
 custom_id = st.session_state["custom_id"]
 df_raw_od_data = st.session_state["df_raw_od_data"]
@@ -43,6 +46,84 @@ TIME_WINDOW_KEYS = (
 )
 
 
+# OD calibration of the last Apply, run on the reads in the time windows. A
+# df_processed of sessions saved before (no "df_processed_calibrated") is calibrated.
+CALIBRATION_KEYS = (
+    "od_calibration_table",
+    "od_calibration_window",
+    "od_calibration_warnings",
+    "df_processed_calibrated",
+)
+
+
+def calibrate(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """df calibrated with the table of the last Apply, if df_processed is not
+    calibrated yet; reads set to NaN (outside the time windows) do not count for
+    the calibration endpoints."""
+    ss = st.session_state
+    table = ss.get("od_calibration_table")
+    if table is None or ss.get("df_processed_calibrated", True):
+        return df, []
+    return apply_linear_adjustments(
+        df, table, endpoint_window=int(ss.get("od_calibration_window", 1))
+    )
+
+
+def windowed(df_processed: pd.DataFrame, windows) -> pd.DataFrame:
+    """df_rolling: the processed reads in the time windows, calibrated on them."""
+    df = apply_time_windows(df_processed, *windows) if windows else df_processed
+    df, warnings = calibrate(df)
+    st.session_state["od_calibration_warnings"] = warnings
+    return df
+
+
+def calibration_plot(df_processed: pd.DataFrame, windows, reactor):
+    """Calibration plot of one reactor, or None when it is not calibrated here."""
+    ss = st.session_state
+    table = ss.get("od_calibration_table")
+    if table is None or ss.get("df_processed_calibrated", True):
+        return None
+    targets = {str(k): v for k, v in calibration_targets(table).items()}
+    if str(reactor) not in targets or reactor not in df_processed.columns:
+        return None
+    reads = apply_time_windows(df_processed, *windows)[reactor]
+    anchors = calibration_anchors(
+        reads, targets[str(reactor)], int(ss.get("od_calibration_window", 1))
+    )
+    if isinstance(anchors, str):
+        return None
+    return plot_calibration(
+        reads,
+        anchors,
+        title=(
+            f"OD calibration – {reactor}: calibrated = {anchors['target_start']:.3g} "
+            f"+ (OD − {anchors['source_start']:.3g}) × {anchors['slope']:.3g}"
+        ),
+    )
+
+
+REACTORS_INCLUDED_MARKER = "- Reactors included in analysis:"
+
+
+def loading_summary(ss) -> str:
+    """Summary of loading the data, without the filtering lines of Step 2.
+
+    The filtering lines are rebuilt on every application of the options, so they must
+    not be part of the starting point (else re-applying would duplicate them).
+    """
+    base = ss.get("upload_loading_summary_msg")
+    if base is None:  # restored session: strip the filtering part of the saved text
+        base = (ss.get("upload_processing_summary_msg") or "").split(
+            REACTORS_INCLUDED_MARKER
+        )[0]
+    return base
+
+
+def per_reactor(counts: pd.Series) -> str:
+    """Per reactor counts, e.g. 'R1: 3, R2: 0'."""
+    return ", ".join(f"{reactor}: {int(n):,d}" for reactor, n in counts.items())
+
+
 def callback_clear_raw_data():
     st.session_state["df_raw_od_data"] = None
     st.session_state["df_wide_raw_od_data"] = None
@@ -54,6 +135,9 @@ def callback_clear_raw_data():
     st.session_state["df_processed"] = None
     st.session_state["df_rolling"] = None
     st.session_state["upload_processing_summary_msg"] = None
+    st.session_state["upload_loading_summary_msg"] = None
+    for key in CALIBRATION_KEYS:
+        st.session_state.pop(key, None)
     # reset the time windows and reactor selection of the previous data
     for key in list(st.session_state):
         if key in TIME_WINDOW_KEYS or str(key).startswith(
@@ -90,6 +174,28 @@ def window_slider(label: str, key: str, stored, lo: float, hi: float, **kwargs):
     the stored window (or the full range) when its value does not fit [lo, hi]."""
     st.session_state[key] = stored_window(st.session_state.get(key, stored), lo, hi)
     return st.slider(label, lo, hi, key=key, **kwargs)
+
+
+def clip_window(stored, lo: float, hi: float):
+    """A stored (start, end) window clipped to [lo, hi], or None if it does not
+    overlap [lo, hi] (or nothing is stored)."""
+    if not isinstance(stored, (tuple, list)) or len(stored) != 2:
+        return None
+    start, end = max(lo, float(stored[0])), min(hi, float(stored[1]))
+    return (start, end) if start < end else None
+
+
+def store_reactor_window(reactor, key: str, lo: float, hi: float):
+    """Store the reactor's window set on its slider, only if it narrows [lo, hi],
+    so a widened global window applies again to an unrestricted reactor. Stored
+    only when the slider is moved: a window clipped by a narrower global window is
+    kept as set."""
+    ranges = st.session_state.setdefault("dashboard_time_ranges", {})
+    start, end = st.session_state[key]
+    if (start, end) == (lo, hi):
+        ranges.pop(reactor, None)
+    else:
+        ranges[reactor] = (float(start), float(end))
 
 
 def option_key(name: str, value) -> str:
@@ -165,6 +271,7 @@ def clear_saved_od_adjustment():
 ########################################################################################
 # Session State Restore
 render_restore_session_state_ui()
+render_settings_preset_ui(st.session_state.get("custom_id") or "autogrowth")
 
 ########################################################################################
 # Step 1: Upload the OD data file and the optional metadata files
@@ -185,6 +292,8 @@ with st.container(border=True, key="card_upload_1"):
         ),
         required=True,
         width="stretch",
+        # the loaded data is in the format of the previous type
+        on_change=callback_clear_raw_data,
     )
     st.session_state["reactor_type"] = reactor_type
     od_col, calibration_col, turbidostat_col = st.columns(3, gap="medium")
@@ -433,9 +542,9 @@ with st.container(border=True, key="card_upload_2"):
             step=0.01,
         )
         _outlier_options = ["None", "IQR", "ECOD"]
-        _outlier_default = st.session_state.get("outlier_method", "None")
+        _outlier_default = st.session_state.get("outlier_method", "IQR")
         if _outlier_default not in _outlier_options:
-            _outlier_default = "None"
+            _outlier_default = "IQR"
         method_col, param1_col, param2_col = st.columns(3, vertical_alignment="bottom")
         outlier_method = method_col.selectbox(
             "Outlier detection method",
@@ -512,12 +621,24 @@ with st.container(border=True, key="card_upload_2"):
     with rounding_columns[0]:
         # Older session snapshots allowed rounding intervals below 5 seconds.
         st.session_state["round_time"] = max(5, st.session_state.get("round_time", 5))
+        exact_timestamps = st.checkbox(
+            "Keep exact timestamps (no rounding)",
+            key=option_key(
+                "exact_timestamps", st.session_state.get("exact_timestamps", False)
+            ),
+            help=(
+                "Each reactor keeps its own read times and no reads are merged. "
+                "The filters then work on each reactor's own reads. Forward/"
+                "backward filling only fills reads removed by the filters."
+            ),
+        )
         round_time = st.number_input(
             "Round time (s)",
             min_value=5,
             max_value=300,
             key=option_key("round_time", st.session_state["round_time"]),
             step=5,
+            disabled=exact_timestamps,
             help=(
                 "Round time to the nearest multiple of this many seconds (defining "
                 "the timesteps), to align time series with slight time offsets. "
@@ -607,23 +728,25 @@ with st.container(border=True, key="card_upload_2"):
         r_min, r_max = min_t, max_t
         if len(observed) > 1 and observed.min() < observed.max():
             lo, hi = float(observed.min()), float(observed.max())
+            # keyed by its bounds, so an unrestricted reactor follows the global
+            # window; its own window is shown clipped to the bounds
+            key = f"time_window_{reactor}_{lo!r}_{hi!r}"
+            if clip_window(ranges.get(reactor), lo, hi) is None:
+                ranges.pop(reactor, None)  # outside the global window: no reads
             with reactor_col:
                 r_min, r_max = window_slider(
                     f"Time window for {reactor} (hours)",
-                    f"time_window_{reactor}",
-                    ranges.get(reactor),
+                    key,
+                    clip_window(ranges.get(reactor), lo, hi),
                     lo,
                     hi,
+                    on_change=store_reactor_window,
+                    args=(reactor, key, lo, hi),
                     help=(
                         "Bounded by the global time window. Reads outside are left "
                         "out of the analysis of this reactor."
                     ),
                 )
-            # store only narrowed windows, so a widened global window applies
-            if (r_min, r_max) == (lo, hi):
-                ranges.pop(reactor, None)
-            else:
-                ranges[reactor] = (r_min, r_max)
         lo_t, hi_t = max(min_t, r_min), min(max_t, r_max)
         plot_col.plotly_chart(
             plot_reads(
@@ -645,7 +768,9 @@ with st.container(border=True, key="card_upload_2"):
         step=1,
         help=(
             "Only used with an OD adjustment table. "
-            "The medians of the first and last windows match the target ODs. "
+            "The medians of the first and last reads in the time windows match the "
+            "target ODs, so reads before the calibration start can be left out with "
+            "the time windows. "
             "Short curves use smaller, non-overlapping windows. A one-point "
             "window anchors the first and last available readings directly. "
             "With larger windows, individual endpoints can differ from the targets."
@@ -670,6 +795,7 @@ st.session_state["iqr_range_value"] = iqr_range_value
 st.session_state["rolling_window_iqr"] = rolling_window_iqr
 st.session_state["ecod_factor"] = ecod_factor
 st.session_state["round_time"] = round_time
+st.session_state["exact_timestamps"] = exact_timestamps
 st.session_state["aggregate_duplicated_rounded_timepoint"] = (
     aggregate_duplicated_rounded_timepoint
 )
@@ -695,7 +821,7 @@ if button_pressed and file is None and df_raw_od_data is None:
     extra_warn.warning("No data uploaded.")
     st.stop()
 
-msg = st.session_state.get("upload_processing_summary_msg", "")
+msg = loading_summary(st.session_state)
 
 
 # File Uploaded ########################################################################
@@ -748,6 +874,7 @@ if file and (new_upload or button_pressed):
             files=file,
             round_time=round_time,
             keep_core_data=keep_core_data,
+            exact_timestamps=exact_timestamps,
         )
     elif reactor_type == "PioReactor":
         try:
@@ -786,10 +913,12 @@ if file and (new_upload or button_pressed):
             aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
             aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
             aggregate_high_frequency_raw_data=aggregate_high_frequency_raw_data,
+            exact_timestamps=exact_timestamps,
         )
 
     st.session_state["df_raw_od_data"] = df_raw_od_data
     st.session_state["df_wide_raw_od_data"] = df_wide_raw_od_data
+    st.session_state["upload_loading_summary_msg"] = msg
     st.session_state["upload_processing_summary_msg"] = msg
     if new_upload:
         # rerun so the form lists the uploaded reactors
@@ -805,7 +934,9 @@ if button_pressed:
         st.warning("No reactors selected. Select at least one reactor to continue.")
         st.stop()
     st.session_state["reactors_selected"] = reactors_selected
-    msg += "reactors included in analysis: " + ", ".join(reactors_selected) + "\n"
+    # start from the loading summary: re-applying the options must not append twice
+    msg = loading_summary(st.session_state)
+    msg += f"{REACTORS_INCLUDED_MARKER} " + ", ".join(reactors_selected) + "\n"
     # the uploaded data keeps all reactors, so excluded ones can be included again
     df_wide_raw_od_data = df_wide_raw_od_data[reactors_selected]
 
@@ -818,7 +949,7 @@ if button_pressed:
     # df_wide_raw_od_data_filtered will now be used
     df_wide_raw_od_data_filtered = df_wide_raw_od_data.copy()
 
-    msg += "Applied data filtering options:\n"
+    msg += "\nApplied data filtering options:\n\n"
 
     #### Apply Data Filtering options ##################################################
     # all to df_wide_raw_od_data_filtered
@@ -832,13 +963,13 @@ if button_pressed:
         msg += (
             f"- Number of extreme values detected: {mask_extreme_values.sum().sum()}\n"
         )
-        msg += f"   - in detail: {mask_extreme_values.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_extreme_values.sum())}\n"
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
             mask_extreme_values
         )
         masked = masked | mask_extreme_values
 
-    if outlier_method == "ECOD":
+    if outlier_method == "ECOD" and not exact_timestamps:
         mask_na = df_wide_raw_od_data_filtered.isna()
         if not fill_na and mask_na.sum().sum() > 0:
             st.error(
@@ -863,7 +994,11 @@ if button_pressed:
             if outlier_method == "IQR"
             else {"method": "ecod", "factor": ecod_factor}
         )
-        _has_missing = df_wide_raw_od_data_filtered.isna().sum().sum() > 0
+        # with exact timestamps each reactor is filtered on its own reads only
+        kwargs["own_reads"] = kwargs_iqr["own_reads"] = exact_timestamps
+        _has_missing = (
+            not exact_timestamps and df_wide_raw_od_data_filtered.isna().sum().sum() > 0
+        )
         if _has_missing and outlier_method == "ECOD":
             st.toast(
                 "Missing values found: removing IQR outliers and filling gaps "
@@ -872,14 +1007,13 @@ if button_pressed:
         with st.spinner(f"Applying {outlier_method} outlier removal..."):
             if outlier_method == "ECOD" and _has_missing:
                 mask_outliers = df_wide_raw_od_data_filtered.apply(
-                    gc.preprocessing.detect_outliers,
-                    raw=False,
+                    detect_outliers_column,
                     **kwargs_iqr,
                 ).astype(bool)
                 masked = masked | mask_outliers
                 n_out = mask_outliers.sum().sum()
                 msg += f"- Number of outliers detected (IQR): {n_out}\n"
-                msg += f"   - in detail: {mask_outliers.sum().to_dict()}\n"
+                msg += f"   - in detail: {per_reactor(mask_outliers.sum())}\n"
                 df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
                     mask_outliers
                 )
@@ -887,13 +1021,12 @@ if button_pressed:
                     df_wide_raw_od_data_filtered.ffill().bfill()
                 )
             mask_outliers = df_wide_raw_od_data_filtered.apply(
-                gc.preprocessing.detect_outliers,
-                raw=False,
+                detect_outliers_column,
                 **kwargs,
             ).astype(bool)
             n_out = mask_outliers.sum().sum()
             msg += f"- Number of outliers detected ({outlier_method}): {n_out}\n"
-            msg += f"   - in detail: {mask_outliers.sum().to_dict()}\n"
+            msg += f"   - in detail: {per_reactor(mask_outliers.sum())}\n"
             masked = masked | mask_outliers
             df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
                 mask_outliers
@@ -903,13 +1036,12 @@ if button_pressed:
     n_negative = (df_wide_raw_od_data_filtered < 0).sum().sum()
     if n_negative > 0:
         st.warning(f"Found {n_negative:,d} negative OD readings.")
-        msg += f"- Found {n_negative:,d} negative OD readings.\n"
     if remove_negative:
         mask_negative = df_wide_raw_od_data_filtered < 0
         msg += (
             f"- Setting {mask_negative.sum().sum():,d} negative OD readings to NaN.\n"
         )
-        msg += f"   - in detail: {mask_negative.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_negative.sum())}\n"
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(mask_negative)
         masked = masked | mask_negative
     else:
@@ -918,7 +1050,18 @@ if button_pressed:
         # Replace negatives with NaN,
         # then compute centered rolling mean over non-missing values
         temp = df_wide_raw_od_data_filtered.mask(mask_negative)
-        rolling_mean = temp.rolling(window=window, min_periods=1, center=True).mean()
+        if exact_timestamps:  # over each reactor's own reads
+            rolling_mean = temp.apply(
+                lambda c: c.dropna()
+                .rolling(window=window, min_periods=1, center=True)
+                .mean()
+                .reindex(c.index)
+                .interpolate(limit_area="inside")
+            )
+        else:
+            rolling_mean = temp.rolling(
+                window=window, min_periods=1, center=True
+            ).mean()
         df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.mask(
             mask_negative, rolling_mean
         )
@@ -927,7 +1070,7 @@ if button_pressed:
             f"- Imputed {n_imputed:,d} negative OD readings using"
             f" centered rolling mean (window={window}).\n"
         )
-        msg += f"   - in detail: {mask_negative.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_negative.sum())}\n"
         masked = masked | mask_negative
         del temp, rolling_mean, mask_negative
 
@@ -938,10 +1081,16 @@ if button_pressed:
     # Fill missing values for the processed-data view when requested.
     if fill_na:
         mask_na = df_wide_raw_od_data_filtered.isna()
+        if exact_timestamps:  # missing reads: removed by the filters
+            mask_na &= df_wide_raw_od_data.notna()
         msg += f"- Filling {mask_na.sum().sum():,d} missing OD readings.\n"
-        msg += f"   - in detail: {mask_na.sum().to_dict()}\n"
+        msg += f"   - in detail: {per_reactor(mask_na.sum())}\n"
         # ! should I visualize the values differently?
-        df_wide_raw_od_data_filtered = df_wide_raw_od_data_filtered.ffill().bfill()
+        filled = df_wide_raw_od_data_filtered.ffill().bfill()
+        if exact_timestamps:
+            # fill only the reactor's own read times, not the other reactors'
+            filled = filled.where(df_wide_raw_od_data.notna())
+        df_wide_raw_od_data_filtered = filled
 
     df_rolling = df_wide_raw_od_data_filtered.sort_index()
 
@@ -952,31 +1101,30 @@ if button_pressed:
                 "Re-applying will overwrite previous adjustments."
             )
         try:
-            df_rolling, adjustment_warnings = apply_linear_adjustments(
-                df_rolling, df_adjustments, endpoint_window=od_adjustment_window
-            )
-            msg += f"- OD calibration uses up to {od_adjustment_window} points per endpoint.\n"
+            calibration_targets(df_adjustments)
         except KeyError as e:
             error_text = str(e.args[0]) if e.args else str(e)
             st.error(
                 f"Check that the required header and columns are present. {error_text}"
             )
             st.stop()
-        if adjustment_warnings:
-            msg += "- OD calibration warnings:\n"
-        for warning in adjustment_warnings:
-            st.warning(warning)
-            msg += f"    - {warning}\n"
+        msg += (
+            f"- OD calibration uses up to {od_adjustment_window} points per endpoint, "
+            "taken from the reads in the time windows.\n"
+        )
 
     #### switch wide data to time elapsed in hours ####################################
     df_rolling.index = elapsed_hours(df_rolling.index)
 
-    # Untrimmed processed data; df_rolling (used downstream) is this data in the
-    # time windows of Step 2
+    # Untrimmed, uncalibrated processed data; df_rolling (used downstream) is this
+    # data in the time windows of Step 2, calibrated on the reads in them
     st.session_state["df_processed"] = df_rolling
-    st.session_state["df_rolling"] = df_rolling
+    st.session_state["od_calibration_table"] = df_adjustments
+    st.session_state["od_calibration_window"] = int(od_adjustment_window)
+    st.session_state["df_processed_calibrated"] = False
+    st.session_state["df_rolling"] = windowed(df_rolling, windows)
+    st.session_state["applied_time_windows"] = windows
     st.session_state["is_df_rolling_adjusted"] = df_adjustments is not None
-    st.session_state.pop("applied_time_windows", None)
 
     st.session_state["rolling_window_iqr"] = int(rolling_window_iqr)
 
@@ -987,11 +1135,15 @@ if button_pressed:
 ########################################################################################
 ss = st.session_state
 df_wide = ss.get("df_wide_raw_od_data")
-# sessions saved before df_processed existed: their df_rolling is the base
-df_processed = ss.setdefault("df_processed", ss.get("df_rolling"))
+# sessions saved before df_processed existed: their df_rolling is the base. None
+# counts as missing too: the first (empty) render stores None, and restoring such
+# a session over it keeps that None
+if ss.get("df_processed") is None:
+    ss["df_processed"] = ss.get("df_rolling")
+df_processed = ss["df_processed"]
 if windows is not None and df_processed is not None:
     if ss.get("applied_time_windows") != windows:
-        ss["df_rolling"] = apply_time_windows(df_processed, *windows)
+        ss["df_rolling"] = windowed(df_processed, windows)
         ss["applied_time_windows"] = windows
     reactors = list(df_wide.columns)
     if ss.get("review_reactor") not in reactors:
@@ -1016,6 +1168,7 @@ if windows is not None and df_processed is not None:
             args=(-1, reactors),
             key="review_prev",
             type="primary",
+            shortcut="Left",
         )
         reactor = reactor_col.selectbox("Reactor", reactors, key="review_reactor")
         next_col.button(
@@ -1026,6 +1179,7 @@ if windows is not None and df_processed is not None:
             args=(1, reactors),
             key="review_next",
             type="primary",
+            shortcut="Right",
         )
         processing_summary = ss.get("upload_processing_summary_msg")
         if processing_summary:
@@ -1049,12 +1203,17 @@ if windows is not None and df_processed is not None:
             ),
             width="stretch",
         )
+        for warning in ss.get("od_calibration_warnings") or []:
+            st.warning(f"OD calibration: {warning}")
         df_rolling = ss.get("df_rolling")
         if reactor in df_rolling.columns:
             st.plotly_chart(
                 plot_reads(df_rolling[reactor], title=f"Processed reads – {reactor}"),
                 width="stretch",
             )
+        calibration = calibration_plot(df_processed, windows, reactor)
+        if calibration is not None:
+            st.plotly_chart(calibration, width="stretch")
 # endregion
 
 # region: Debugging and inspection

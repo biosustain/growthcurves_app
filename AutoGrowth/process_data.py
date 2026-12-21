@@ -40,6 +40,96 @@ COLUMN_TYPES_PIO: dict = {
 }
 
 
+def fitting_iqr_window(n_reads: int, window_size: int) -> int:
+    """IQR window (odd) for a series of n_reads: window_size, or the largest odd
+    window growthcurves' IQR detection can use on that few reads (it needs
+    n_reads >= 1.5 * window - 1). 0 when the series is too short."""
+    window_size = int(window_size) | 1
+    k = min(window_size // 2, n_reads // 3)
+    return 2 * k + 1 if k >= 1 else 0
+
+
+def detect_outliers_column(
+    s: pd.Series, *, own_reads: bool = False, **kwargs
+) -> pd.Series:
+    """Outlier mask of one reactor (``growthcurves.preprocessing.detect_outliers``);
+    the IQR window is shortened for short series, none flagged if too short.
+    With own_reads, only the reactor's reads count (missing values dropped first),
+    as needed with exact timestamps, where each reactor has reads at other times."""
+    import growthcurves as gc
+
+    if own_reads:
+        reads = s.dropna()
+        mask = detect_outliers_column(reads, **kwargs) if len(reads) else reads
+        return mask.reindex(s.index, fill_value=False).astype(bool)
+    if kwargs.get("method") == "iqr":
+        w = fitting_iqr_window(len(s), kwargs["window_size"])
+        if w == 0:
+            return pd.Series(False, index=s.index)
+        kwargs = {**kwargs, "window_size": w}
+    return pd.Series(
+        gc.preprocessing.detect_outliers(s.to_numpy(float), **kwargs), index=s.index
+    ).astype(bool)
+
+
+def calibration_anchors(
+    column: pd.Series, targets: list[float], endpoint_window: int
+) -> dict | str:
+    """Anchors of one reactor's linear OD calibration, or the reason it cannot
+    be calibrated.
+
+    The medians of the first and last ``endpoint_window`` non-missing reads
+    (fewer, non-overlapping, for short curves) map to the first and last target
+    OD. Returns ``{"start_index", "end_index", "source_start", "source_end",
+    "target_start", "target_end", "slope"}`` with the index labels of the reads
+    in each endpoint window.
+    """
+    if len(targets) < 2:
+        return "fewer than two OD values in adjustment table"
+    positions = column.notna().to_numpy().nonzero()[0]
+    if len(positions) < 2:
+        return "fewer than two available OD readings"
+    window = min(endpoint_window, len(positions) // 2)
+    start_pos, end_pos = positions[:window], positions[-window:]
+    source_start = column.iloc[start_pos].median()
+    source_end = column.iloc[end_pos].median()
+    if source_end == source_start:
+        return "identical start and end median OD readings"
+    target_start, target_end = targets[0], targets[-1]
+    return {
+        "start_index": column.index[start_pos],
+        "end_index": column.index[end_pos],
+        "source_start": float(source_start),
+        "source_end": float(source_end),
+        "target_start": float(target_start),
+        "target_end": float(target_end),
+        "slope": float((target_end - target_start) / (source_end - source_start)),
+    }
+
+
+def calibration_targets(adjustment_table: pd.DataFrame) -> dict:
+    """Target ODs per reactor of an adjustment table, in table order."""
+    missing_columns = {"reactor", "od"} - set(adjustment_table.columns)
+    if missing_columns:
+        raise KeyError(
+            "Adjustment table is missing columns: "
+            f"{', '.join(sorted(missing_columns))}.",
+        )
+    table = adjustment_table.loc[:, ["reactor", "od"]].dropna(subset=["reactor"])
+    return {
+        reactor: group["od"].dropna().tolist()
+        for reactor, group in table.groupby("reactor", sort=False)
+    }
+
+
+def _column_of(df: pd.DataFrame, reactor):
+    """Column label of reactor in df, matched as text (tables read from files
+    give str, OD data may have numeric labels)."""
+    if reactor in df.columns:
+        return reactor
+    return next((c for c in df.columns if str(c) == str(reactor)), None)
+
+
 def apply_linear_adjustments(
     df_rolling: pd.DataFrame,
     adjustment_table: pd.DataFrame,
@@ -48,56 +138,29 @@ def apply_linear_adjustments(
     """Map each reactor's start and end window medians to its target ODs.
 
     Each window uses up to ``endpoint_window`` non-missing readings from its
-    end of the time-ordered curve. Short curves use smaller, non-overlapping
-    windows. The same affine transformation applies to every reading. A
-    one-point window anchors the first and last available readings directly.
+    end of the time-ordered curve (see ``calibration_anchors``), so reads left
+    out (set to NaN, e.g. outside the time windows) do not count. The same
+    affine transformation applies to every reading. A one-point window anchors
+    the first and last available readings directly.
     """
     if not isinstance(endpoint_window, Integral) or endpoint_window < 1:
         raise ValueError("The OD adjustment window must be a positive integer.")
 
-    missing_columns = {"reactor", "od"} - set(adjustment_table.columns)
-    if missing_columns:
-        raise KeyError(
-            "Adjustment table is missing columns: "
-            f"{', '.join(sorted(missing_columns))}.",
-        )
-
     warnings = []
     adjusted = df_rolling.copy()
-    table = adjustment_table.loc[:, ["reactor", "od"]].dropna(subset=["reactor"])
-
-    for reactor, group in table.groupby("reactor", sort=False):
-        if reactor not in df_rolling.columns:
+    for reactor, targets in calibration_targets(adjustment_table).items():
+        col = _column_of(df_rolling, reactor)
+        if col is None:
             warnings.append(f"Reactor '{reactor}' not found in df_rolling columns.")
             continue
-        targets = group["od"].dropna().tolist()
-        if len(targets) < 2:
-            warnings.append(
-                f"Reactor '{reactor}' has fewer than two OD values in adjustment table."
-            )
+        anchors = calibration_anchors(df_rolling[col], targets, endpoint_window)
+        if isinstance(anchors, str):
+            warnings.append(f"Reactor '{reactor}' has {anchors}.")
             continue
-
-        column = df_rolling[reactor]
-        positions = column.notna().to_numpy().nonzero()[0]
-        if len(positions) < 2:
-            warnings.append(
-                f"Reactor '{reactor}' has fewer than two available OD readings."
-            )
-            continue
-
-        window = min(endpoint_window, len(positions) // 2)
-        source_start = column.iloc[positions[:window]].median()
-        source_end = column.iloc[positions[-window:]].median()
-        if source_end == source_start:
-            warnings.append(
-                f"Reactor '{reactor}' has identical start and end median OD readings."
-            )
-            continue
-
-        target_start, target_end = targets[0], targets[-1]
-        slope = (target_end - target_start) / (source_end - source_start)
-        calibrated = target_start + (column - source_start) * slope
-        adjusted[reactor] = calibrated
+        adjusted[col] = (
+            anchors["target_start"]
+            + (df_rolling[col] - anchors["source_start"]) * anchors["slope"]
+        )
 
     return adjusted, warnings
 
@@ -186,8 +249,56 @@ def read_od_adjustment_table(file) -> pd.DataFrame:
     return pd.read_csv(file, sep=delimiter).convert_dtypes()
 
 
-def read_pioreactor_csv(file: str, round_time: int = 60):
-    """Read raw OD data from a PioReactor export CSV file and round timestamps."""
+def round_timestamps(ts: pd.Series, round_time: int, exact: bool = False) -> pd.Series:
+    """Timestamps rounded to round_time seconds, or unchanged if exact."""
+    return ts.copy() if exact else ts.dt.round(f"{round_time}s")
+
+
+def median_interval_seconds(times: pd.Series, groups: pd.Series) -> float | None:
+    """Median over reactors of each reactor's median time between reads, in seconds.
+
+    ``times`` are datetimes or numbers in seconds; ``groups`` the reactor of each read.
+    Only one reactor's differences are held in memory at a time.
+    """
+    medians = []
+    for _, t in times.groupby(groups):
+        d = t.dropna().sort_values().diff().dropna()
+        if pd.api.types.is_timedelta64_dtype(d):
+            d = d.dt.total_seconds()
+        d = d[d > 0]
+        if len(d):
+            medians.append(float(d.median()))
+    return float(pd.Series(medians).median()) if medians else None
+
+
+def raw_time_summary(
+    times: pd.Series, groups: pd.Series, as_datetime: bool = True
+) -> str:
+    """Summary line of the time span and sampling interval of the raw reads."""
+    interval = median_interval_seconds(times, groups)
+    span = times.max() - times.min()
+    span_h = (span.total_seconds() if as_datetime else float(span)) / 3600
+    text = f"- Raw reads span {span_h:,.1f} h"
+    if as_datetime:
+        text += f" ({times.min()} to {times.max()})"
+    if interval is not None:
+        text += f"; median (of median) time between reads per reactor: {interval:.1f}s"
+    return text + ".\n"
+
+
+def timepoint_reduction_summary(n_reads: int, df_wide: pd.DataFrame) -> str:
+    """Summary line on how many reads are left as timepoints of the wide data."""
+    return (
+        f"- Wide data has {df_wide.shape[0]:,d} timepoints for {df_wide.shape[1]} "
+        f"reactors ({n_reads:,d} reads before; "
+        f"{n_reads / max(df_wide.shape[0] * df_wide.shape[1], 1):.1f} reads per "
+        "reactor timepoint).\n"
+    )
+
+
+def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
+    """Read raw OD data from a PioReactor export CSV file and round timestamps
+    (kept as they are if exact)."""
     df_raw_od_data = pd.read_csv(file, converters=COLUMN_TYPES_PIO).convert_dtypes()
 
     # ! add check that required columns are in data and have correct dtypes (pandera)
@@ -195,29 +306,40 @@ def read_pioreactor_csv(file: str, round_time: int = 60):
         f"- Loaded {df_raw_od_data.shape[0]:,d} rows "
         f"and {df_raw_od_data.shape[1]:,d} columns.\n"
     )
+    if {"timestamp_localtime", "pioreactor_unit"} <= set(df_raw_od_data.columns):
+        msg += raw_time_summary(
+            df_raw_od_data["timestamp_localtime"], df_raw_od_data["pioreactor_unit"]
+        )
     # round timestamp data
     df_raw_od_data.insert(
         0,
         "timestamp_rounded",
-        df_raw_od_data["timestamp_localtime"].dt.round(
-            f"{round_time}s",
-        ),
+        round_timestamps(df_raw_od_data["timestamp_localtime"], round_time, exact),
     )
     return df_raw_od_data, msg
 
 
-def read_chibio_csv(files: list[Path], round_time: int = 60) -> pd.DataFrame:
+def read_chibio_csv(
+    files: list[Path], round_time: int = 60, exact: bool = False
+) -> pd.DataFrame:
     dfs = []
     for file in files:
         df = pd.read_csv(file)
         df["reactor"] = file.name
         dfs.append(df)
     df = pd.concat(dfs, ignore_index=True)
-    # elapsed time in seconds is rounded
-    df["elapsed_time_in_seconds"] = (
-        df["exp_time"] / round_time
-    ).dropna().round().astype(int) * round_time
+    # elapsed time in seconds is rounded (kept as it is if exact)
+    if exact:
+        df["elapsed_time_in_seconds"] = df["exp_time"].astype(float)
+    else:
+        df["elapsed_time_in_seconds"] = (
+            df["exp_time"] / round_time
+        ).dropna().round().astype(int) * round_time
     msg = f"- Loaded {df.shape[0]:,d} rows " f"and {df.shape[1]:,d} columns.\n"
+    if "exp_time" in df.columns:
+        msg += raw_time_summary(
+            df["exp_time"].astype(float), df["reactor"], as_datetime=False
+        )
     return df, msg
 
 
@@ -238,8 +360,9 @@ def process_chibio_data(
     files: list[Path],
     round_time: int = 60,
     keep_core_data: bool = True,
+    exact_timestamps: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    df, msg = read_chibio_csv(files, round_time)
+    df, msg = read_chibio_csv(files, round_time, exact=exact_timestamps)
     df, N_dropped = drop_na_pioreactor_raw_od_data(
         df, subset=REQUIRED_COLUMNS["Chi.Bio"]
     )
@@ -257,6 +380,9 @@ def process_chibio_data(
     df_wide = df.pivot(
         index="elapsed_time_in_seconds", columns="reactor", values="od_measured"
     )
+    if not exact_timestamps:
+        msg += f"- Elapsed time rounded to {round_time} seconds.\n"
+    msg += timepoint_reduction_summary(df.shape[0], df_wide)
     return df, df_wide, msg
 
 
@@ -268,6 +394,7 @@ def process_od_pioreactor(
     aggregate_duplicated_rounded_timepoint_method: str = "mean",
     aggregate_high_frequency_raw_data: bool = False,
     min_raw_sampling_interval_seconds: int = 15,
+    exact_timestamps: bool = False,
 ):
     """Process raw OD data from a PioReactor export CSV file and return both the
     raw and wide formats of the data, along with a summary message and a boolean
@@ -305,7 +432,9 @@ def process_od_pioreactor(
         The processed raw OD data, the processed wide OD data, a summary message of
         the processing steps.
     """
-    df_raw_od_data, msg = read_pioreactor_csv(file, round_time)
+    df_raw_od_data, msg = read_pioreactor_csv(file, round_time, exact=exact_timestamps)
+    if exact_timestamps:
+        msg += "- Kept the exact timestamps (no rounding).\n"
     if aggregate_high_frequency_raw_data:
         n_before = df_raw_od_data.shape[0]
         df_raw_od_data, was_aggregated, median_interval_seconds = (
@@ -316,9 +445,9 @@ def process_od_pioreactor(
             )
         )
         if was_aggregated:
-            df_raw_od_data["timestamp_rounded"] = df_raw_od_data[
-                "timestamp_localtime"
-            ].dt.round(f"{round_time}s")
+            df_raw_od_data["timestamp_rounded"] = round_timestamps(
+                df_raw_od_data["timestamp_localtime"], round_time, exact_timestamps
+            )
             n_after = df_raw_od_data.shape[0]
             msg += (
                 "- Aggregated high-frequency raw OD data sampled every "
@@ -415,6 +544,7 @@ def process_od_pioreactor(
             columns="pioreactor_unit",
             values="od_reading",
         )
+    msg += timepoint_reduction_summary(df_raw_od_data.shape[0], df_wide_raw_od_data)
     df_raw_od_data = df_raw_od_data.rename(
         columns=REQUIRED_COLUMNS_NAME_MAP["PioReactor"]
     )
