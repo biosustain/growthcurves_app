@@ -1168,6 +1168,7 @@ if windows is not None and df_processed is not None:
             args=(-1, reactors),
             key="review_prev",
             type="primary",
+            shortcut="Left",
         )
         reactor = reactor_col.selectbox("Reactor", reactors, key="review_reactor")
         next_col.button(
@@ -1178,6 +1179,7 @@ if windows is not None and df_processed is not None:
             args=(1, reactors),
             key="review_next",
             type="primary",
+            shortcut="Right",
         )
         processing_summary = ss.get("upload_processing_summary_msg")
         if processing_summary:
