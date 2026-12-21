@@ -403,3 +403,29 @@ def test_curve_parameters_are_remembered_for_batch_and_dilutions(monkeypatch):
         assert not app.exception
         assert app.number_input(key="batch_min_fold").value == fold
     assert app.number_input(key="analysis_detection_k").value == 6.0
+
+
+def test_uploaded_dilution_events_are_the_default_mode(monkeypatch):
+    app = _analysis_app(monkeypatch)
+    assert app.pills(key="analysis_dilution_mode").value == "none"
+    app.number_input(key="batch_min_fold").set_value(1.8).run()
+
+    # an events file uploaded on the Upload Data page selects it
+    app.session_state["turbidostat_meta_upload_bytes"] = b"timestamp,unit\n1,a\n"
+    app.switch_page("3_comparative_plots.py").run()
+    app.switch_page("1_growth_analysis.py").run()
+    assert not app.exception
+    assert app.pills(key="analysis_dilution_mode").value == "events"
+    assert app.number_input(key="batch_min_fold").value == 1.1  # dilution default
+
+    # another choice for the same file is kept
+    app.pills(key="analysis_dilution_mode").set_value("none").run()
+    app.switch_page("3_comparative_plots.py").run()
+    app.switch_page("1_growth_analysis.py").run()
+    assert app.pills(key="analysis_dilution_mode").value == "none"
+    assert app.number_input(key="batch_min_fold").value == 1.8
+
+    # a new events file selects it again
+    app.session_state["turbidostat_meta_upload_bytes"] = b"timestamp,unit\n2,a\n"
+    app.run()
+    assert app.pills(key="analysis_dilution_mode").value == "events"

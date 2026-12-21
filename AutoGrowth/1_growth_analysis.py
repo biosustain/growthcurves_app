@@ -17,9 +17,12 @@ Session state
   events and automatic detection share theirs).
 - The dilution and curve analysis settings are kept between pages by the entry
   point (``settings_preset.keep_settings``).
+- analysis_events_seen: fingerprint of the last dilution events file that set
+  the dilution mode to the uploaded events (see ``_default_to_events``).
 - an_*__{curve id}: widget state of the review controls of one curve.
 """
 
+import hashlib
 from io import BytesIO
 
 import check_fit_plots
@@ -134,6 +137,23 @@ def _on_mode_change():
         ss.pop(k, None)
     saved = ss.get("analysis_saved_options", {}).get(_mode(), {})
     ss.update({k: v for k, v in saved.items() if str(k).startswith("batch_")})
+
+
+def _default_to_events():
+    """Split at the uploaded dilution events by default: a newly uploaded events
+    file selects them, once per file, so another choice made afterwards is
+    kept. Without an events file the default is no dilutions."""
+    data = ss.get("turbidostat_meta_upload_bytes")
+    if data is None:
+        ss.setdefault("analysis_dilution_mode", "none")
+        return
+    seen = hashlib.sha1(bytes(data)).hexdigest()
+    if ss.get("analysis_events_seen") == seen:
+        return
+    ss["analysis_events_seen"] = seen
+    if ss.get("analysis_dilution_mode") != "events":
+        ss["analysis_dilution_mode"] = "events"
+        _on_mode_change()
 
 
 def _save_options():
@@ -1059,7 +1079,7 @@ with st.container(border=True, key="card_analysis_1"):
     st.header("Step 1. Configure and Run Analysis")
     st.subheader("Set dilution detection")
     has_events = ss.get("turbidostat_meta_upload_bytes") is not None
-    ss.setdefault("analysis_dilution_mode", "none")
+    _default_to_events()
     mode = st.pills(
         "Split each reactor at its dilutions",
         list(DILUTION_MODES),
