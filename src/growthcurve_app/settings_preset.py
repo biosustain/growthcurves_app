@@ -7,7 +7,10 @@ and the dilution settings), and the per-mode analysis defaults.
 
 Loading a preset in the app starts a fresh session: the data, results and
 other state are cleared, then the settings are written into session state
-before the widgets run (from a button callback), like a restored session.
+before the widgets run (from a button callback), like a restored session. The
+whole file is read and checked first: settings whose value a widget would not
+accept are left out with a warning, and a file without any usable setting
+leaves the session unchanged.
 """
 
 from __future__ import annotations
@@ -23,6 +26,9 @@ from growthcurve_app.session_state import _from_json_value, _to_json_serializabl
 FORMAT = "autogrowth-settings"
 VERSION = 1
 PREFIXES = ("opt_", "batch_")
+# widget keys with a prefix that are not settings: the experiment ID belongs to
+# one dataset (and its download file names), not to a shared preset
+EXCLUDED = frozenset({"opt_custom_id"})
 KEYS = frozenset(
     {
         # Upload Data page, mirrors of its widgets (defaults of the opt_* keys)
@@ -54,7 +60,134 @@ KEYS = frozenset(
 
 
 def is_setting(key: str) -> bool:
-    return key in KEYS or str(key).startswith(PREFIXES)
+    return key not in EXCLUDED and (key in KEYS or str(key).startswith(PREFIXES))
+
+
+# --- values the widgets accept --------------------------------------------------
+# A wrong value (e.g. text for a number input) makes the widget fail on the next
+# render, after a fresh load has already cleared the session. Each check returns
+# the value as the widget expects it (e.g. float for a float input) or raises
+# ValueError.
+def _bool(v):
+    if not isinstance(v, bool):
+        raise ValueError("expected true or false")
+    return v
+
+
+def _number(lo=None, hi=None, integer=False):
+    def check(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("expected a number")
+        if integer:
+            if not float(v).is_integer():
+                raise ValueError("expected a whole number")
+            v = int(v)
+        else:
+            v = float(v)
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            raise ValueError(f"expected a number in [{lo}, {hi}]")
+        return v
+
+    return check
+
+
+def _choice(*options, optional=False):
+    def check(v):
+        if v is None and optional:
+            return v
+        if v not in options:
+            raise ValueError(f"expected one of {', '.join(map(repr, options))}")
+        return v
+
+    return check
+
+
+def _text(optional=False):
+    def check(v):
+        if v is None and optional:
+            return v
+        if not isinstance(v, str):
+            raise ValueError("expected text")
+        return v
+
+    return check
+
+
+def _scalar(v):
+    """Settings without a known contract: a single JSON value only."""
+    if v is not None and not isinstance(v, (bool, int, float, str)):
+        raise ValueError("expected a single value")
+    return v
+
+
+def _saved_options(v):
+    """``analysis_saved_options``: analysis options per mode."""
+    if not isinstance(v, dict) or not all(
+        mode in ("batch", "dilutions") and isinstance(opts, dict)
+        for mode, opts in v.items()
+    ):
+        raise ValueError("expected options per mode (batch, dilutions)")
+    return {
+        mode: {str(k): check(str(k), x) for k, x in opts.items()}
+        for mode, opts in v.items()
+    }
+
+
+# Upload Data page settings, by the name of the mirror key (opt_<name> is the
+# widget key), and Growth Analysis page settings, by widget key
+CONTRACTS = {
+    "reactor_type": _choice("PioReactor", "Chi.Bio"),
+    "negative_handling": _choice(
+        "Set negative OD readings to missing (NaN)",
+        "Impute negative values by moving average",
+        optional=True,
+    ),
+    "remove_negative": _bool,
+    "fill_na": _bool,
+    "remove_max": _bool,
+    "quantile_max": _number(0.9, 1.0),
+    "outlier_method": _choice("None", "IQR", "ECOD"),
+    "iqr_range_value": _number(1.0, 5.0),
+    "rolling_window_iqr": _number(11, 141, integer=True),
+    "ecod_factor": _number(0.5, 12.0),
+    "exact_timestamps": _bool,
+    "round_time": _number(5, 300, integer=True),
+    "aggregate_duplicated_rounded_timepoint": _bool,
+    "aggregate_duplicated_rounded_timepoint_method": _choice("median", "mean"),
+    "aggregate_high_frequency_raw_data": _bool,
+    "od_adjustment_window": _number(1, integer=True),
+    "batch_model_family": _choice(
+        "Mechanistic parametric", "Phenomenological parametric", "Non-parametric"
+    ),
+    "batch_growth_method": _text(),
+    "batch_window_points": _number(3, 200, integer=True),
+    "batch_min_window_hours": _number(0.0),
+    "batch_spline_mode": _choice("auto", "manual"),
+    "batch_spline_smooth": _number(0.0),
+    "batch_min_data_points": _number(1, 100, integer=True),
+    "batch_min_signal_to_noise": _number(0.1, 100.0),
+    "batch_min_od_increase": _number(0.0),
+    "batch_min_growth_rate": _number(0.0),
+    "batch_min_fold": _number(1.0),
+    "analysis_dilution_mode": _choice("none", "events", "auto", optional=True),
+    "analysis_detection_k": _number(1.0),
+    "analysis_skip_first": _bool,
+    "analysis_skip_last": _bool,
+    "analysis_drop_margin": _number(0, 50, integer=True),
+    "analysis_derivative_window_h": _number(0.05),
+    "analysis_mu_method": _text(),
+    "analysis_saved_options": _saved_options,
+}
+
+
+def check(key: str, value: Any) -> Any:
+    """``value`` as the widget of setting ``key`` accepts it; ValueError if not."""
+    name = key
+    if name.startswith("opt_"):
+        name = name[len("opt_") :]
+        if name.endswith("_pill"):  # toggle button: its label when on, else None
+            return _text(optional=True)(value)
+    return CONTRACTS.get(name, _scalar)(value)
 
 
 def keep_settings(state: MutableMapping) -> None:
@@ -87,27 +220,45 @@ def to_json(state: Mapping) -> str:
 def load(
     state: MutableMapping, text: str | bytes, fresh: bool = False
 ) -> tuple[list[str], list[str]]:
-    """Write the settings of a preset into state. Returns (keys set, warnings);
-    keys that are not settings are ignored. With ``fresh``, state is cleared
-    first (data, results and all other state), but only for a valid settings
-    file: a file that cannot be read leaves state unchanged."""
+    """Write the settings of a preset into state. Returns (keys set, warnings).
+
+    The whole file is read and checked before state is changed: keys that are
+    not settings are ignored, settings whose value the widget would not accept
+    are left out, each with a warning. With ``fresh``, state is cleared first
+    (data, results and all other state), but only when the file holds at least
+    one usable setting: otherwise state is left unchanged."""
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         return [], [f"Not a settings file: {e}"]
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         return [], ["Not an AutoGrowth settings file."]
-    settings = data.get("settings") or {}
+    settings = data.get("settings")
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        return [], ["Not an AutoGrowth settings file: its settings are not a mapping."]
+    values, warnings = {}, []
+    ignored = sorted(str(k) for k in settings if not is_setting(str(k)))
+    if ignored:
+        warnings.append(f"Ignored unknown keys: {', '.join(ignored)}")
+    for key, value in settings.items():
+        key = str(key)
+        if not is_setting(key):
+            continue
+        try:
+            values[key] = check(key, _from_json_value(value))
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            warnings.append(f"Ignored setting {key} = {value!r}: {e}")
+    if not values:
+        if fresh:
+            warnings.append("No settings loaded: the session was left unchanged.")
+        return [], warnings
     if fresh:
         state.clear()
-    ignored = sorted(k for k in settings if not is_setting(k))
-    applied = []
-    for key, value in settings.items():
-        if is_setting(key):
-            state[key] = _from_json_value(value)
-            applied.append(key)
-    warnings = [f"Ignored unknown keys: {', '.join(ignored)}"] if ignored else []
-    return applied, warnings
+    for key, value in values.items():  # session state has no update()
+        state[key] = value
+    return list(values), warnings
 
 
 # --- UI ---------------------------------------------------------------------------
