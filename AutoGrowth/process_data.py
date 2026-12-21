@@ -254,6 +254,48 @@ def round_timestamps(ts: pd.Series, round_time: int, exact: bool = False) -> pd.
     return ts.copy() if exact else ts.dt.round(f"{round_time}s")
 
 
+def median_interval_seconds(times: pd.Series, groups: pd.Series) -> float | None:
+    """Median over reactors of each reactor's median time between reads, in seconds.
+
+    ``times`` are datetimes or numbers in seconds; ``groups`` the reactor of each read.
+    Only one reactor's differences are held in memory at a time.
+    """
+    medians = []
+    for _, t in times.groupby(groups):
+        d = t.dropna().sort_values().diff().dropna()
+        if pd.api.types.is_timedelta64_dtype(d):
+            d = d.dt.total_seconds()
+        d = d[d > 0]
+        if len(d):
+            medians.append(float(d.median()))
+    return float(pd.Series(medians).median()) if medians else None
+
+
+def raw_time_summary(
+    times: pd.Series, groups: pd.Series, as_datetime: bool = True
+) -> str:
+    """Summary line of the time span and sampling interval of the raw reads."""
+    interval = median_interval_seconds(times, groups)
+    span = times.max() - times.min()
+    span_h = (span.total_seconds() if as_datetime else float(span)) / 3600
+    text = f"- Raw reads span {span_h:,.1f} h"
+    if as_datetime:
+        text += f" ({times.min()} to {times.max()})"
+    if interval is not None:
+        text += f"; median (of median) time between reads per reactor: {interval:.1f}s"
+    return text + ".\n"
+
+
+def timepoint_reduction_summary(n_reads: int, df_wide: pd.DataFrame) -> str:
+    """Summary line on how many reads are left as timepoints of the wide data."""
+    return (
+        f"- Wide data has {df_wide.shape[0]:,d} timepoints for {df_wide.shape[1]} "
+        f"reactors ({n_reads:,d} reads before; "
+        f"{n_reads / max(df_wide.shape[0] * df_wide.shape[1], 1):.1f} reads per "
+        "reactor timepoint).\n"
+    )
+
+
 def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
     """Read raw OD data from a PioReactor export CSV file and round timestamps
     (kept as they are if exact)."""
@@ -264,6 +306,10 @@ def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
         f"- Loaded {df_raw_od_data.shape[0]:,d} rows "
         f"and {df_raw_od_data.shape[1]:,d} columns.\n"
     )
+    if {"timestamp_localtime", "pioreactor_unit"} <= set(df_raw_od_data.columns):
+        msg += raw_time_summary(
+            df_raw_od_data["timestamp_localtime"], df_raw_od_data["pioreactor_unit"]
+        )
     # round timestamp data
     df_raw_od_data.insert(
         0,
@@ -290,6 +336,10 @@ def read_chibio_csv(
             df["exp_time"] / round_time
         ).dropna().round().astype(int) * round_time
     msg = f"- Loaded {df.shape[0]:,d} rows " f"and {df.shape[1]:,d} columns.\n"
+    if "exp_time" in df.columns:
+        msg += raw_time_summary(
+            df["exp_time"].astype(float), df["reactor"], as_datetime=False
+        )
     return df, msg
 
 
@@ -330,6 +380,9 @@ def process_chibio_data(
     df_wide = df.pivot(
         index="elapsed_time_in_seconds", columns="reactor", values="od_measured"
     )
+    if not exact_timestamps:
+        msg += f"- Elapsed time rounded to {round_time} seconds.\n"
+    msg += timepoint_reduction_summary(df.shape[0], df_wide)
     return df, df_wide, msg
 
 
@@ -491,6 +544,7 @@ def process_od_pioreactor(
             columns="pioreactor_unit",
             values="od_reading",
         )
+    msg += timepoint_reduction_summary(df_raw_od_data.shape[0], df_wide_raw_od_data)
     df_raw_od_data = df_raw_od_data.rename(
         columns=REQUIRED_COLUMNS_NAME_MAP["PioReactor"]
     )
