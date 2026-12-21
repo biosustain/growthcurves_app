@@ -429,3 +429,33 @@ def test_uploaded_dilution_events_are_the_default_mode(monkeypatch):
     app.session_state["turbidostat_meta_upload_bytes"] = b"timestamp,unit\n2,a\n"
     app.run()
     assert app.pills(key="analysis_dilution_mode").value == "events"
+
+
+def test_loading_settings_starts_a_fresh_session(monkeypatch):
+    from growthcurve_app import settings_preset
+
+    app = _analysis_app(monkeypatch)
+    next(b for b in app.button if b.label == "Run Analysis").click().run()
+    assert app.session_state["analysis_curves"]
+    preset = json.dumps(
+        {
+            "format": "autogrowth-settings",
+            "version": 1,
+            "settings": {"batch_min_fold": 1.3, "analysis_drop_margin": 5},
+        }
+    ).encode()
+    # AppTest cannot fill a file uploader
+    monkeypatch.setattr(settings_preset, "_uploaded", lambda: preset)
+    app.switch_page("0_upload_data.py").run()
+    assert not app.exception
+    app.button(key="load_settings_preset").click().run()
+    assert not app.exception
+    assert any("Loaded 2 settings" in s.value for s in app.success)
+    for key in ("df_rolling", "analysis_curves", "analysis_fits"):
+        assert key not in app.session_state or app.session_state[key] is None
+    assert app.session_state["df_raw_od_data"] is None
+    assert app.session_state["batch_min_fold"] == 1.3
+
+    app.switch_page("1_growth_analysis.py").run()
+    assert not app.exception
+    assert any("upload data first" in w.value for w in app.warning)

@@ -44,3 +44,20 @@ def test_load_ignores_unknown_keys_and_other_files():
     assert warnings == ["Ignored unknown keys: df_rolling"]
     assert settings_preset.load({}, "{}")[1] == ["Not an AutoGrowth settings file."]
     assert settings_preset.load({}, "not json")[1][0].startswith("Not a settings file")
+
+
+def test_fresh_load_clears_the_session_only_for_a_settings_file():
+    text = json.dumps(
+        {
+            "format": "autogrowth-settings",
+            "version": 1,
+            "settings": {"batch_min_fold": 1.3},
+        }
+    )
+    state = {"df_rolling": 1, "analysis_curves": {}, "batch_min_fold": 1.8}
+    assert settings_preset.load(state, "not json", fresh=True)[0] == []
+    assert state == {"df_rolling": 1, "analysis_curves": {}, "batch_min_fold": 1.8}
+
+    applied, warnings = settings_preset.load(state, text, fresh=True)
+    assert (applied, warnings) == (["batch_min_fold"], [])
+    assert state == {"batch_min_fold": 1.3}

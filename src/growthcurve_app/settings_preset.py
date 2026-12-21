@@ -5,8 +5,9 @@ A preset is a small JSON file, so a group can share one set of settings
 of the Upload Data page (``opt_*``) and the Growth Analysis page (``batch_*``
 and the dilution settings), and the per-mode analysis defaults.
 
-The values are written into session state before the widgets run (from a
-button callback), like a restored session.
+Loading a preset in the app starts a fresh session: the data, results and
+other state are cleared, then the settings are written into session state
+before the widgets run (from a button callback), like a restored session.
 """
 
 from __future__ import annotations
@@ -83,9 +84,13 @@ def to_json(state: Mapping) -> str:
     )
 
 
-def load(state: MutableMapping, text: str | bytes) -> tuple[list[str], list[str]]:
+def load(
+    state: MutableMapping, text: str | bytes, fresh: bool = False
+) -> tuple[list[str], list[str]]:
     """Write the settings of a preset into state. Returns (keys set, warnings);
-    keys that are not settings are ignored."""
+    keys that are not settings are ignored. With ``fresh``, state is cleared
+    first (data, results and all other state), but only for a valid settings
+    file: a file that cannot be read leaves state unchanged."""
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -93,6 +98,8 @@ def load(state: MutableMapping, text: str | bytes) -> tuple[list[str], list[str]
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         return [], ["Not an AutoGrowth settings file."]
     settings = data.get("settings") or {}
+    if fresh:
+        state.clear()
     ignored = sorted(k for k in settings if not is_setting(k))
     applied = []
     for key, value in settings.items():
@@ -107,11 +114,18 @@ def load(state: MutableMapping, text: str | bytes) -> tuple[list[str], list[str]
 UPLOAD_KEY = "settings_preset_upload"
 
 
-def _on_load():
+def _uploaded() -> bytes | None:
+    """Content of the uploaded settings file, or None."""
     upload = st.session_state.get(UPLOAD_KEY)
-    if upload is None:
+    return None if upload is None else upload.getvalue()
+
+
+def _on_load():
+    """Start a fresh session with the settings of the uploaded file."""
+    text = _uploaded()
+    if text is None:
         return
-    applied, warnings = load(st.session_state, upload.getvalue())
+    applied, warnings = load(st.session_state, text, fresh=True)
     st.session_state["settings_preset_result"] = (len(applied), warnings)
 
 
@@ -120,8 +134,9 @@ def render_settings_preset_ui(custom_id: str = "autogrowth") -> None:
     with st.expander("Settings preset (no data)", icon=":material/tune:"):
         st.caption(
             "Share one set of processing and analysis settings: download them as "
-            "a small JSON file, and load it here before applying the options to "
-            "new data. Data and results are not included."
+            "a small JSON file, and load it here to start a fresh session with "
+            "them. Data and results are not included: loading settings clears "
+            "the uploaded data, the analysis and all other settings."
         )
         down_col, up_col = st.columns(2, gap="large")
         down_col.download_button(
@@ -139,7 +154,8 @@ def render_settings_preset_ui(custom_id: str = "autogrowth") -> None:
                 type="primary",
                 key="load_settings_preset",
                 on_click=_on_load,
-                disabled=st.session_state.get(UPLOAD_KEY) is None,
+                help="Starts a fresh session: the data and results are cleared.",
+                disabled=_uploaded() is None,
             )
         result = st.session_state.pop("settings_preset_result", None)
         if result is not None:
