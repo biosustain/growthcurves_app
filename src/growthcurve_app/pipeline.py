@@ -64,6 +64,49 @@ def detect_dilutions(
     return {str(reactor): dil.detect(df[reactor], k=k) for reactor in df.columns}
 
 
+def moved_dilutions(
+    df: pd.DataFrame,
+    reactors,
+    drops: dict[str, list],
+    *,
+    k: float = 8,
+    covered: dict[str, dict] | None = None,
+) -> list[str]:
+    """The ``reactors`` whose dilutions detected in ``df`` are not the ``drops``
+    detected before: one appeared, disappeared or moved by more than 3 reads (at
+    least 3 min, as the edges of a drop shift a little with other filters).
+
+    Only times both cover are compared (``covered``: see ``run_inputs``), so
+    trimming or widening the time window is no change. Drops close to the ends of
+    that range are left out, as detection needs the reads on both sides.
+    """
+    out = []
+    for r in map(str, reactors):
+        if reactor_column(df, r) is None:
+            continue
+        s = reactor_series(df, r)
+        if s.size < dil.MIN_READS:
+            continue
+        t = s.index.to_numpy(float)
+        c = (covered or {}).get(r) or {"first": t[0], "last": t[-1]}
+        lo = max(t[0], c["first"]) + dil.REACH / 60
+        hi = min(t[-1], c["last"]) - dil.REACH / 60
+        tol = max(3 * float(np.median(np.diff(t))), 3 / 60) + 1e-9
+        old, new = clean_drops(drops.get(r, ())), dil.detect(s, k=k)
+
+        def unmatched(a, b, lo=lo, hi=hi, tol=tol):
+            return any(
+                lo < p
+                and e < hi
+                and not any(abs(p - q) <= tol and abs(e - f) <= tol for q, f in b)
+                for p, e in a
+            )
+
+        if unmatched(old, new) or unmatched(new, old):
+            out.append(r)
+    return out
+
+
 def clean_drops(drops) -> list[tuple[float, float]]:
     """Drops as sorted (peak, end) pairs with peak <= end; overlapping drops merged.
     A single time (as stored by older sessions) is a cut there (peak = end)."""

@@ -33,6 +33,7 @@ REACH = 25  # half-width of the hinge window around a candidate (min)
 SNAP_SD = 2  # snap tolerance (noise SDs)
 PEN = 16  # penalty per knot, in units of ln n
 PERSIST = 10  # a drop must stay down this long (min)
+MIN_READS = 20  # fewer reads: no detection
 
 
 def _ln(s: pd.Series) -> tuple[np.ndarray, np.ndarray]:
@@ -159,7 +160,7 @@ def detect(s: pd.Series, k: float = 8) -> list[tuple[float, float]]:
     """Dilutions ``[(peak, end), ...]`` (hours) of one reactor's OD reads, indexed by
     time in hours. ``k``: detection threshold in noise SDs."""
     t, y = _ln(s)
-    if len(t) < 20:
+    if len(t) < MIN_READS:
         return []
     dt = np.median(np.diff(t)) * 60
     sig = _noise_sd(t, y)

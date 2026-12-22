@@ -448,3 +448,26 @@ def test_input_changes_notice_added_reactors_and_widened_reads():
         added, widened, covered = pipeline.input_changes(covered, df)
         assert (added, widened) == (["2"], ["r1"])
         assert covered == {"r1": {"first": 6.0, "last": 20.0}}
+
+
+def test_moved_dilutions_ignores_trimming_but_not_other_dilutions():
+    s, _ = _turbidostat(seed=1)
+    df = pd.DataFrame({"r1": s})
+    drops = pipeline.detect_dilutions(df)
+    assert len(drops["r1"]) > 5
+    covered = pipeline.run_inputs(df)
+
+    def moved(new, covered=covered):
+        return pipeline.moved_dilutions(new, ["r1"], drops, covered=covered)
+
+    assert moved(df) == [] and moved(df * 1.3) == []
+    # every way of trimming, also through a drop; then widened again
+    for lo in np.arange(3, 8, 0.4):
+        trimmed = df.loc[lo : lo + 15]
+        assert moved(trimmed) == [], lo
+        assert moved(df, pipeline.run_inputs(trimmed)) == [], lo
+    # the same times and reactor, other dilution times
+    shifted = pd.DataFrame({"r1": np.roll(s.to_numpy(), 40)}, index=s.index)
+    assert moved(shifted) == ["r1"]
+    # no dilutions any more
+    assert moved(pd.DataFrame({"r1": np.exp(0.05 * s.index)}, index=s.index)) == ["r1"]

@@ -117,3 +117,67 @@ def test_changed_dilution_events_file_clears_stored_analysis(monkeypatch):
     assert not app.exception
     assert "analysis_curves" not in app.session_state
     assert any("dilution events file changed" in i.value for i in app.info)
+
+
+def _sawtooth(shift=0.0):
+    t = np.arange(0, 12, 2 / 60)
+    return pd.DataFrame(
+        {r: 0.3 * np.exp(mu * np.mod(t + shift, 2.0)) for r, mu in [("r1", 0.35)]},
+        index=t,
+    )
+
+
+def test_other_detected_dilutions_clear_the_stored_analysis(monkeypatch):
+    monkeypatch.chdir(REPO)
+    app = AppTest.from_file(
+        str(REPO / "AutoGrowth/1_growth_analysis.py"), default_timeout=60
+    )
+    app.session_state["df_rolling"] = _sawtooth()
+    app.run()
+    app.pills(key="analysis_dilution_mode").set_value("auto").run()
+    next(b for b in app.button if b.label == "Run Analysis").click().run()
+    assert len(app.session_state["analysis_curves"]) > 3
+
+    # trimmed: refitted within the same windows
+    app.session_state["df_rolling"] = _sawtooth().loc[3.0:]
+    app.run()
+    assert not app.exception
+    assert any("Refitted" in w.value for w in app.warning)
+    assert app.session_state["analysis_curves"]
+
+    # same reactor and times, dilutions 0.7 h earlier
+    app.session_state["df_rolling"] = _sawtooth(shift=0.7).loc[3.0:]
+    app.run()
+    assert not app.exception
+    assert "analysis_curves" not in app.session_state
+    assert any("dilutions detected" in i.value for i in app.info)
+
+
+def test_dilution_columns_are_kept_between_pages(monkeypatch):
+    """Their widgets are on the Upload Data page only: neither a custom column nor
+    the fingerprint of the events file may change on the other pages."""
+    monkeypatch.chdir(REPO)
+    monkeypatch.syspath_prepend(str(REPO / "AutoGrowth"))
+    import ui_components
+
+    def key(state):
+        monkeypatch.setattr(ui_components.st, "session_state", state)
+        try:
+            return ui_components.events_key()
+        finally:
+            monkeypatch.undo()
+
+    data = {"turbidostat_meta_upload_bytes": b"x"}
+    defaults = {**data, **ui_components.DILUTION_COLUMNS}
+    assert key(dict(data)) == key(defaults)
+    assert key({**defaults, "turbidostat_reactor_col": "unit"}) != key(defaults)
+
+    monkeypatch.chdir(REPO)
+    app = AppTest.from_file(str(REPO / "AutoGrowth/app.py"), default_timeout=60)
+    app.run()
+    app.text_input(key="turbidostat_reactor_col").set_value("unit").run()
+    app.switch_page("1_growth_analysis.py").run()
+    assert app.session_state["turbidostat_reactor_col"] == "unit"
+    app.switch_page("0_upload_data.py").run()
+    assert not app.exception
+    assert app.text_input(key="turbidostat_reactor_col").value == "unit"

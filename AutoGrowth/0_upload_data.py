@@ -16,7 +16,7 @@ from process_data import (
     read_od_adjustment_table,
 )
 from reactor_selector import reactor_selector
-from ui_components import page_header_with_help
+from ui_components import DILUTION_COLUMNS, page_header_with_help
 
 import growthcurve_app
 from growthcurve_app.session_state import render_restore_session_state_ui
@@ -46,13 +46,15 @@ TIME_WINDOW_KEYS = (
 )
 
 
-# OD calibration of the last Apply, run on the reads in the time windows. A
-# df_processed of sessions saved before (no "df_processed_calibrated") is calibrated.
+# OD calibration of the last Apply, run on the reads in the time windows.
+# od_is_calibrated: whether the ODs in df_processed are calibrated already, so they
+# must not be calibrated again. False after every Apply (also without a table);
+# missing in older sessions, which stored calibrated ODs.
 CALIBRATION_KEYS = (
     "od_calibration_table",
     "od_calibration_window",
     "od_calibration_warnings",
-    "df_processed_calibrated",
+    "od_is_calibrated",
 )
 
 
@@ -62,7 +64,7 @@ def calibrate(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     the calibration endpoints."""
     ss = st.session_state
     table = ss.get("od_calibration_table")
-    if table is None or ss.get("df_processed_calibrated", True):
+    if table is None or ss.get("od_is_calibrated", True):
         return df, []
     return apply_linear_adjustments(
         df, table, endpoint_window=int(ss.get("od_calibration_window", 1))
@@ -81,7 +83,7 @@ def calibration_plot(df_processed: pd.DataFrame, windows, reactor):
     """Calibration plot of one reactor, or None when it is not calibrated here."""
     ss = st.session_state
     table = ss.get("od_calibration_table")
-    if table is None or ss.get("df_processed_calibrated", True):
+    if table is None or ss.get("od_is_calibrated", True):
         return None
     targets = {str(k): v for k, v in calibration_targets(table).items()}
     if str(reactor) not in targets or reactor not in df_processed.columns:
@@ -449,9 +451,8 @@ with st.container(border=True, key="card_upload_1"):
             key="upload_page_turbidostat_meta",
             disabled=reactor_type != "PioReactor",
         )
-        st.session_state.setdefault("turbidostat_timestamp_col", "timestamp_localtime")
-        st.session_state.setdefault("turbidostat_reactor_col", "pioreactor_unit")
-        st.session_state.setdefault("turbidostat_message_col", "message")
+        for key, default in DILUTION_COLUMNS.items():
+            st.session_state.setdefault(key, default)
         timestamp_options = ["timestamp", "timestamp_localtime"]
         if st.session_state.get("turbidostat_timestamp_col") not in timestamp_options:
             st.session_state["turbidostat_timestamp_col"] = "timestamp_localtime"
@@ -1121,7 +1122,7 @@ if button_pressed:
     st.session_state["df_processed"] = df_rolling
     st.session_state["od_calibration_table"] = df_adjustments
     st.session_state["od_calibration_window"] = int(od_adjustment_window)
-    st.session_state["df_processed_calibrated"] = False
+    st.session_state["od_is_calibrated"] = False
     st.session_state["df_rolling"] = windowed(df_rolling, windows)
     st.session_state["applied_time_windows"] = windows
     st.session_state["is_df_rolling_adjusted"] = df_adjustments is not None

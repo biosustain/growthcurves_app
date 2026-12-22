@@ -46,6 +46,10 @@ KEYS = frozenset(
         "aggregate_duplicated_rounded_timepoint_method",
         "aggregate_high_frequency_raw_data",
         "od_adjustment_window",
+        # Upload Data page, columns of the dilution events file
+        "turbidostat_timestamp_col",
+        "turbidostat_reactor_col",
+        "turbidostat_message_col",
         # Growth Analysis page
         "analysis_dilution_mode",
         "analysis_detection_k",
@@ -156,6 +160,9 @@ CONTRACTS = {
     "aggregate_duplicated_rounded_timepoint_method": _choice("median", "mean"),
     "aggregate_high_frequency_raw_data": _bool,
     "od_adjustment_window": _number(1, integer=True),
+    "turbidostat_timestamp_col": _choice("timestamp", "timestamp_localtime"),
+    "turbidostat_reactor_col": _text(),
+    "turbidostat_message_col": _text(),
     "batch_model_family": _choice(
         "Mechanistic parametric", "Phenomenological parametric", "Non-parametric"
     ),
