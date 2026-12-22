@@ -35,7 +35,8 @@ This page loads, processes and reviews a single OD dataset, step by step:
 2. Configure the processing options and the time window, and apply them
 3. Review the uploaded and processed reads of each reactor used by the Growth Analysis page
 
-The tables of each step can be downloaded on the Downloads page.
+The tables of each step can be downloaded on the Downloads page. How read times are
+kept, rounded and merged is described on the Good to know page.
 """
 
 page_header_with_help("Upload Data", UPLOAD_HELP)
@@ -727,6 +728,8 @@ with st.container(border=True, key="card_upload_2"):
             help=(
                 "If selected, PioReactor raw OD data sampled faster than every 15 "
                 "seconds is aggregated to 15-second time bins before processing. "
+                "This replaces the uploaded reads and their times: to go back, "
+                "upload the original file again (see the Good to know page). "
                 "Not used with exact timestamps."
             ),
         )
