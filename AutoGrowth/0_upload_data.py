@@ -1271,6 +1271,12 @@ if windows is not None and df_processed is not None:
     reactors = list(df_wide.columns)
     if ss.get("review_reactor") not in reactors:
         ss["review_reactor"] = reactors[0]
+    processing_summary = ss.get("upload_processing_summary_msg")
+    if processing_summary:
+        # self-contained: does not change with the reactor selected below
+        with st.container(border=True, key="card_upload_summary"):
+            st.subheader("Processing summary of OD readings")
+            st.markdown(processing_summary)
     with st.container(border=True, key="card_upload_3"):
         st.header(
             "Step 3. Review Data",
@@ -1304,10 +1310,6 @@ if windows is not None and df_processed is not None:
             type="primary",
             shortcut="Right",
         )
-        processing_summary = ss.get("upload_processing_summary_msg")
-        if processing_summary:
-            st.subheader("Processing summary of OD readings")
-            st.markdown(processing_summary)
         masked = ss.get("masked")
         removed = (
             reactor_reads(masked, reactor, windows)
