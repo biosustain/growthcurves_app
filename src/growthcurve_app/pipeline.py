@@ -416,7 +416,8 @@ def window_points_for(t: np.ndarray, options: dict) -> int:
             return len(t)
         ends = np.searchsorted(t, starts + hours - 1e-9, side="left")
         reads = ends - np.searchsorted(t, starts, side="left") + 1
-        n = max(n, int(reads.max()))
+        # later starts cannot reach it: enough reads that no window starts there
+        n = max(n, int(reads.max()), len(t) - starts.size + 1)
     return max(1, min(n, len(t)))
 
 

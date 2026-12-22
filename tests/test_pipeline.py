@@ -389,6 +389,18 @@ def test_window_points_follow_the_densest_reads():
     assert spans.min() >= 0.5 - 1e-9
 
 
+def test_window_points_cover_a_short_dense_stretch_at_the_end():
+    opts = {"window_points": 3, "min_window_hours": 0.5}
+    # the dense reads at the end span less than 0.5 h themselves
+    t = np.array([0, 1, 1.1, 1.2, 1.3, 1.4])
+    assert pipeline.window_points_for(t, opts) == 6
+    t = np.r_[np.arange(0, 5, 0.25), 5 + np.arange(20) / 60]
+    n = pipeline.window_points_for(t, opts)
+    spans = t[n - 1 :] - t[: len(t) - n + 1]
+    assert n < len(t) and spans.min() >= 0.5 - 1e-9
+    assert (t[n - 2 :] - t[: len(t) - n + 2]).min() < 0.5  # no larger than needed
+
+
 def test_curves_shorter_than_the_minimum_window_are_not_fitted():
     t = np.arange(20) * 30 / 3600  # 20 reads 30 s apart: 9.5 minutes
     y = 0.05 * np.exp(0.3 * t)
