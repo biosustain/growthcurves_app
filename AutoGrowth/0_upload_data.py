@@ -242,16 +242,21 @@ def option_key(name: str, value) -> str:
     return key
 
 
-def toggle_option(option: str, name: str, value: bool, **kwargs) -> bool:
+def toggle_option(
+    option: str, name: str, value: bool, label: str | None = None, **kwargs
+) -> bool:
     """A single button, on when selected, filling its column: the button version of
-    a checkbox for the option saved under name."""
+    a checkbox for the option saved under name.
+
+    Streamlit does not show the help icon of a widget whose label is collapsed, so
+    pass a short label to show above the button, carrying the help tooltip."""
     key = option_key(f"{name}_pill", option if value else None)
     return (
         st.segmented_control(
-            option,
+            label or option,
             [option],
             key=key,
-            label_visibility="collapsed",
+            label_visibility="visible" if label else "collapsed",
             width="stretch",
             **kwargs,
         )
@@ -690,12 +695,18 @@ with st.container(border=True, key="card_upload_2"):
             "Aggregate data by rounded timepoints",
             "aggregate_duplicated_rounded_timepoint",
             st.session_state.get("aggregate_duplicated_rounded_timepoint", True),
+            label="Rounded timepoints",
             help=(
                 "If selected, multiple measurements for the same reactor within "
                 "the rounded time window will be aggregated by median or mean. "
                 "If not selected, the app will attempt to pivot the data to "
                 "wide format without aggregation, which will lead to errors if "
-                "there are duplicated timepoints after rounding."
+                "there are duplicated timepoints after rounding.\n\n"
+                "**Difference to 'Aggregate reads faster than 15 s':** this "
+                "option runs when pivoting to wide format, applies to any reactor "
+                "type and only merges reads that fall into the same *rounded* "
+                "time step (see 'Round time'). It does not change the "
+                "uploaded raw data."
             ),
         )
     _value = st.session_state.get(
@@ -725,13 +736,22 @@ with st.container(border=True, key="card_upload_2"):
             "Aggregate reads faster than 15 s (PioReactor)",
             "aggregate_high_frequency_raw_data",
             st.session_state.get("aggregate_high_frequency_raw_data", False),
+            label="Raw OD reads",
             disabled=reactor_type != "PioReactor" or exact_timestamps,
             help=(
                 "If selected, PioReactor raw OD data sampled faster than every 15 "
                 "seconds is aggregated to 15-second time bins before processing. "
                 "This replaces the uploaded reads and their times: to go back, "
-                "upload the original file again (see the Good to know page). "
-                "Not used with exact timestamps."
+                "upload the original file again (see the Good to know page), but "
+                "exported sessions will have a smaller raw data size. "
+                "Not used with exact timestamps.\n\n"
+                "**Difference to 'Aggregate data by rounded timepoints':** this "
+                "option works on the **raw OD data** of the PioReactor, "
+                "before any rounding or pivoting, and only takes effect if the "
+                "median sampling interval is below 15 s. It reduces very dense "
+                "raw reads to 15 s bins, whereas the rounded-timepoint option "
+                "merges duplicates after rounding to 'Round time' and does not "
+                "modify the raw reads."
             ),
         )
     st.divider()
