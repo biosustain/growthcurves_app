@@ -64,6 +64,49 @@ def detect_dilutions(
     return {str(reactor): dil.detect(df[reactor], k=k) for reactor in df.columns}
 
 
+def moved_dilutions(
+    df: pd.DataFrame,
+    reactors,
+    drops: dict[str, list],
+    *,
+    k: float = 8,
+    covered: dict[str, dict] | None = None,
+) -> list[str]:
+    """The ``reactors`` whose dilutions detected in ``df`` are not the ``drops``
+    detected before: one appeared, disappeared or moved by more than 3 reads (at
+    least 3 min, as the edges of a drop shift a little with other filters).
+
+    Only times both cover are compared (``covered``: see ``run_inputs``), so
+    trimming or widening the time window is no change. Drops close to the ends of
+    that range are left out, as detection needs the reads on both sides.
+    """
+    out = []
+    for r in map(str, reactors):
+        if reactor_column(df, r) is None:
+            continue
+        s = reactor_series(df, r)
+        if s.size < dil.MIN_READS:
+            continue
+        t = s.index.to_numpy(float)
+        c = (covered or {}).get(r) or {"first": t[0], "last": t[-1]}
+        lo = max(t[0], c["first"]) + dil.REACH / 60
+        hi = min(t[-1], c["last"]) - dil.REACH / 60
+        tol = max(3 * float(np.median(np.diff(t))), 3 / 60) + 1e-9
+        old, new = clean_drops(drops.get(r, ())), dil.detect(s, k=k)
+
+        def unmatched(a, b, lo=lo, hi=hi, tol=tol):
+            return any(
+                lo < p
+                and e < hi
+                and not any(abs(p - q) <= tol and abs(e - f) <= tol for q, f in b)
+                for p, e in a
+            )
+
+        if unmatched(old, new) or unmatched(new, old):
+            out.append(r)
+    return out
+
+
 def clean_drops(drops) -> list[tuple[float, float]]:
     """Drops as sorted (peak, end) pairs with peak <= end; overlapping drops merged.
     A single time (as stored by older sessions) is a cut there (peak = end)."""
@@ -110,19 +153,26 @@ def segments(t: np.ndarray, drops=()) -> list[tuple[float, float]]:
 
 
 def widen_drops(t: np.ndarray, drops=(), n: int = 0) -> list[tuple[float, float]]:
-    """Drops widened by n reads of time points t on each side: the peak moves to
-    the n-th read before it, the end to the n-th read after it, so reads right
-    next to a dilution (pump, mixing) are left out of the segments."""
+    """Drops widened by n reads of time points t on each side, so reads right
+    next to a dilution (pump, mixing) are left out of the segments: n more reads
+    before the peak and n more reads after the end belong to no segment. Drops
+    wholly before the first or after the last read (e.g. events of a full run
+    with a trimmed time window) are left unchanged."""
     drops = clean_drops(drops)
     if n <= 0 or not len(t):
         return drops
     t = np.asarray(t, dtype=float)
     out = []
     for p, e in drops:
+        if e < t[0] or p > t[-1]:
+            out.append((p, e))
+            continue
+        # segments are (start, end]: reads at or before p stay, reads up to and
+        # including e are left out; both bounds move by n reads
         i = int(np.searchsorted(t, p, side="right")) - 1  # last read at or before p
-        j = int(np.searchsorted(t, e, side="left"))  # first read at or after e
+        j = int(np.searchsorted(t, e, side="right")) - 1  # last read at or before e
         new_p = float(t[max(i - n, 0)]) if i >= 0 else p
-        new_e = float(t[min(j + n, len(t) - 1)]) if j < len(t) else e
+        new_e = float(t[min(j + n, len(t) - 1)]) if j >= 0 else e
         out.append((min(new_p, p), max(new_e, e)))
     return clean_drops(out)
 
@@ -156,12 +206,23 @@ def reactor_series(df: pd.DataFrame, reactor) -> pd.Series:
     return df[reactor_column(df, reactor)].dropna()
 
 
-def curve_series(s: pd.Series, start: float, end: float) -> pd.Series:
+def curve_series(
+    s: pd.Series, start: float, end: float, include_start: bool | None = None
+) -> pd.Series:
     """Readings of one segment. Half-open, (start, end]: the reading at a cut
     ends the previous segment. The first segment includes its start. The reads
-    inside a drop (peak, end] belong to no segment."""
+    inside a drop (peak, end] belong to no segment.
+
+    ``include_start`` is a stored curve's ``start_inclusive``: whether it is the
+    first segment of its reactor, which stays so when the reads before it come
+    back (time window widened again). None (segments, older sessions): the
+    segment starting at or before the first reading includes its start."""
+    if s.empty:
+        return s
     t = s.index
-    lower = t >= start if start <= t[0] else t > start
+    if include_start is None:
+        include_start = start <= t[0]
+    lower = t >= start if include_start else t > start
     return s[lower & (t <= end)]
 
 
@@ -170,7 +231,10 @@ def curve_reads(df: pd.DataFrame, curve: dict) -> pd.Series | None:
     if reactor_column(df, curve["reactor"]) is None:
         return None
     return curve_series(
-        reactor_series(df, curve["reactor"]), curve["start"], curve["end"]
+        reactor_series(df, curve["reactor"]),
+        curve["start"],
+        curve["end"],
+        curve.get("start_inclusive"),
     )
 
 
@@ -238,7 +302,20 @@ def refresh(
         t = reactor_series(df, c["reactor"]).index
         start = max(float(c["start"]), float(t[0]))
         end = min(float(c["end"]), float(t[-1]))
-        c = {**c, "start": start, "end": end, "signature": signature(reads)}
+        # a start clipped to the first reading includes it (as read above);
+        # curves of older sessions get the rule curve_series applied to them
+        inclusive = c.get("start_inclusive")
+        if start > float(c["start"]):
+            inclusive = True
+        elif inclusive is None:
+            inclusive = start <= float(t[0])
+        c = {
+            **c,
+            "start": start,
+            "end": end,
+            "start_inclusive": inclusive,
+            "signature": signature(reads),
+        }
         new_k = (
             k
             if (start, end) == (curves[k]["start"], curves[k]["end"])
@@ -324,17 +401,33 @@ def rekey(
 
 # --- fitting --------------------------------------------------------------------
 def window_points_for(t: np.ndarray, options: dict) -> int:
-    """Minimum sliding-window size in reads: ``window_points``, raised so the
-    window spans at least ``min_window_hours`` at the curve's median read
-    spacing (dense reads, e.g. every 30 s, otherwise give windows of a few
-    minutes that follow the noise). At most the number of reads."""
+    """Minimum sliding-window size in reads: ``window_points``, raised so that
+    every window of that many reads spans at least ``min_window_hours`` (dense
+    reads, e.g. every 30 s, otherwise give windows of a few minutes that follow
+    the noise). Uses the actual read times, so with irregular spacing the
+    densest stretch sets the size. At most the number of reads; a curve shorter
+    than ``min_window_hours`` is rejected in ``fit_curve``."""
     n = int(options["window_points"])
     hours = float(options.get("min_window_hours") or 0)
     if hours > 0 and len(t) > 1:
-        dt = float(np.median(np.diff(np.asarray(t, dtype=float))))
-        if dt > 0:
-            n = max(n, int(np.ceil(hours / dt - 1e-9)) + 1)
+        t = np.asarray(t, dtype=float)
+        starts = t[t + hours <= t[-1] + 1e-9]  # windows that can reach the span
+        if not starts.size:  # the curve is shorter: all of its reads
+            return len(t)
+        ends = np.searchsorted(t, starts + hours - 1e-9, side="left")
+        reads = ends - np.searchsorted(t, starts, side="left") + 1
+        # later starts cannot reach it: enough reads that no window starts there
+        n = max(n, int(reads.max()), len(t) - starts.size + 1)
     return max(1, min(n, len(t)))
+
+
+def shorter_than_min_window(t: np.ndarray, options: dict) -> bool:
+    """Whether a sliding-window curve spans less than ``min_window_hours``, so
+    no window can reach the minimum duration."""
+    hours = float(options.get("min_window_hours") or 0)
+    if options.get("selected_model") != "sliding_window" or hours <= 0:
+        return False
+    return len(t) < 2 or float(t[-1]) - float(t[0]) < hours - 1e-9
 
 
 def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None, dict]:
@@ -344,6 +437,16 @@ def fit_curve(t: np.ndarray, y: np.ndarray, options: dict) -> tuple[dict | None,
     """
     t_start = time.time()
     model = options["selected_model"]
+    if shorter_than_min_window(t, options):
+        span = float(t[-1]) - float(t[0]) if len(t) else 0.0
+        stats = no_growth_stats(
+            f"Curve spans {span:.2f} h, shorter than the minimum window duration "
+            f"({float(options['min_window_hours']):.2f} h)"
+        )
+        stats["elapsed_time"] = time.time() - t_start
+        stats["model_name"] = model
+        stats["umax_window_at_edge"] = False
+        return None, stats
     window_points = window_points_for(t, options)
     fit, stats = gc.fit_model(
         t=t,
@@ -403,7 +506,8 @@ def analyse(
     """Fit every curve of every reactor.
 
     Returns ``(curves, fits)``, both keyed by curve id. A curve is
-    ``{"reactor", "start", "end", "stats", "params", "used_times", "signature"}``;
+    ``{"reactor", "start", "end", "start_inclusive", "stats", "params",
+    "used_times", "signature"}``;
     ``params`` holds per-curve option overrides, ``used_times`` a lasso subset (or
     None) and ``signature`` the fingerprint of the readings it was fitted to.
     """
@@ -429,6 +533,7 @@ def _fit_segment(s, reactor, start, end, options, curves, fits):
         "reactor": str(reactor),
         "start": float(start),
         "end": float(end),
+        "start_inclusive": bool(start <= s.index[0]),
         "stats": stats,
         "params": {},
         "used_times": None,

@@ -199,7 +199,7 @@ def test_k_sessions_saved_before_are_not_calibrated_twice(monkeypatch):
     _apply(app)
     calibrated = app.session_state["df_rolling"]
     # an older session: its df_processed is already calibrated, no flag
-    del app.session_state["df_processed_calibrated"]
+    del app.session_state["od_is_calibrated"]
     app.session_state["df_processed"] = calibrated
     next(s for s in app.slider if s.label == "Global time window (hours)").set_value(
         (5.0, 15.0)

@@ -100,11 +100,18 @@ def render_about():
     render_markdown("AutoGrowth/markdowns/curve_fitting.md")
 
 
+def render_good_to_know():
+    render_markdown("AutoGrowth/markdowns/good_to_know.md")
+
+
 # Navigation
 raw_data = st.Page("0_upload_data.py", title="Upload Data")
 growth_analysis = st.Page("1_growth_analysis.py", title="Growth Analysis")
 comparative_plots = st.Page("3_comparative_plots.py", title="Comparative Plots")
 downloads_page = st.Page("0_downloads.py", title="Downloads")
+good_to_know_page = st.Page(
+    render_good_to_know, title="Good to know", url_path="good_to_know"
+)
 about_page = st.Page(render_about, title="About")
 
 # Sidebar
@@ -138,6 +145,7 @@ pg = st.navigation(
         growth_analysis,
         comparative_plots,
         downloads_page,
+        good_to_know_page,
         about_page,
     ],
     position="top",

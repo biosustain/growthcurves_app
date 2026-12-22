@@ -12,6 +12,8 @@ Session state
 - analysis_fits: {curve id: fit result}; refitted on demand if missing.
 - analysis_options: options of the last run.
 - analysis_dilutions: {reactor: [(peak, end) hours]} or None for batch data.
+- analysis_detected: {"k", "drops"} of automatic detection as found in the run, to
+  notice other dilutions in changed data (see ``drop_stale_analysis``), else None.
 - analysis_saved_options: {"batch" | "dilutions": {batch_* widget key: value}},
   the curve analysis parameters last set without and with dilutions (uploaded
   events and automatic detection share theirs).
@@ -37,6 +39,7 @@ from growthcurves_options import (
 )
 from plots import plot_dilution_overview
 from ui_components import (
+    dilution_column,
     drop_stale_analysis,
     page_header_with_help,
     show_warning_to_upload_data,
@@ -182,6 +185,7 @@ def _curve_data(cid: str) -> tuple[np.ndarray, np.ndarray]:
         pipeline.reactor_series(ss["df_rolling"], c["reactor"]),
         c["start"],
         c["end"],
+        c.get("start_inclusive"),
     )
     return s.index.to_numpy(float), s.to_numpy(float)
 
@@ -608,8 +612,8 @@ def _dilutions(mode: str, df: pd.DataFrame) -> dict | None:
             df,
             pd.read_csv(BytesIO(events_bytes)),
             ss["start_time"],
-            timestamp_col=ss.get("turbidostat_timestamp_col", "timestamp_localtime"),
-            reactor_col=ss.get("turbidostat_reactor_col", "pioreactor_unit"),
+            timestamp_col=dilution_column("turbidostat_timestamp_col"),
+            reactor_col=dilution_column("turbidostat_reactor_col"),
         )
     except (KeyError, ValueError) as e:
         st.error(
@@ -1173,7 +1177,7 @@ with st.container(border=True, key="card_analysis_1"):
     run = st.button("Run Analysis", type="primary", width="stretch")
 
 if run:
-    dilutions = _dilutions(mode, df_rolling)
+    dilutions = located = _dilutions(mode, df_rolling)
     if dilutions is not None:
         dilutions = _adjust_dilutions(df_rolling, dilutions)
     with st.spinner("Fitting curves...", show_time=True):
@@ -1186,7 +1190,7 @@ if run:
         analysis_dilutions=dilutions,
         analysis_curve=None,
     )
-    store_run_inputs(df_rolling, mode)
+    store_run_inputs(df_rolling, mode, located)
 
 if ss.get("analysis_curves") is None:
     st.stop()

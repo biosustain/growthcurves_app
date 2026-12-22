@@ -72,6 +72,17 @@ def detect_outliers_column(
     ).astype(bool)
 
 
+def own_reads_rolling_mean(reads: pd.Series, window: int) -> pd.Series:
+    """Centred rolling mean of the non-negative reads around each of a reactor's
+    own reads (missing values are other reactors' read times). Negative reads count
+    as positions without a value, so one at either end gets the mean of its
+    neighbours too. Inside, a stretch of negatives longer than the window is
+    interpolated."""
+    own = reads.dropna()
+    mean = own.mask(own < 0).rolling(window, min_periods=1, center=True).mean()
+    return mean.interpolate(limit_area="inside").reindex(reads.index)
+
+
 def calibration_anchors(
     column: pd.Series, targets: list[float], endpoint_window: int
 ) -> dict | str:
@@ -296,10 +307,40 @@ def timepoint_reduction_summary(n_reads: int, df_wide: pd.DataFrame) -> str:
     )
 
 
-def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
-    """Read raw OD data from a PioReactor export CSV file and round timestamps
-    (kept as they are if exact)."""
-    df_raw_od_data = pd.read_csv(file, converters=COLUMN_TYPES_PIO).convert_dtypes()
+AGGREGATED_MARKER = "- Aggregated high-frequency raw OD data"
+
+
+def stored_raw_reads(df_raw_od_data, reactor_type: str) -> pd.DataFrame | None:
+    """The raw reads kept in the session (``df_raw_od_data``) as read from the
+    uploaded file(s), without the columns derived from the time options, to apply
+    other time options when the file is gone (restored session, or after visiting
+    another page). None if they lack a required column."""
+    if df_raw_od_data is None:
+        return None
+    df = df_raw_od_data.drop(
+        columns=["timestamp_rounded", "elapsed_time_in_seconds"], errors="ignore"
+    )
+    required = {*REQUIRED_COLUMNS[reactor_type]}
+    if reactor_type == "PioReactor":
+        names = {v: k for k, v in REQUIRED_COLUMNS_NAME_MAP["PioReactor"].items()}
+        df = df.rename(columns=names)
+        if "timestamp_localtime" in df:  # text in a restored session
+            df["timestamp_localtime"] = pd.to_datetime(
+                df["timestamp_localtime"], format="ISO8601"
+            )
+    else:
+        required.add("reactor")
+    return df.convert_dtypes() if required <= set(df.columns) else None
+
+
+def read_pioreactor_csv(file, round_time: int = 60, exact: bool = False):
+    """Read raw OD data from a PioReactor export CSV file (or take the raw reads
+    of ``stored_raw_reads``) and round timestamps (kept as they are if exact)."""
+    if isinstance(file, pd.DataFrame):
+        df_raw_od_data = file.copy()
+    else:
+        df_raw_od_data = pd.read_csv(file, converters=COLUMN_TYPES_PIO)
+        df_raw_od_data = df_raw_od_data.convert_dtypes()
 
     # ! add check that required columns are in data and have correct dtypes (pandera)
     msg = (
@@ -320,14 +361,19 @@ def read_pioreactor_csv(file: str, round_time: int = 60, exact: bool = False):
 
 
 def read_chibio_csv(
-    files: list[Path], round_time: int = 60, exact: bool = False
+    files: list[Path] | pd.DataFrame, round_time: int = 60, exact: bool = False
 ) -> pd.DataFrame:
-    dfs = []
-    for file in files:
-        df = pd.read_csv(file)
-        df["reactor"] = file.name
-        dfs.append(df)
-    df = pd.concat(dfs, ignore_index=True)
+    """Read Chi.Bio files, one per reactor (or take the raw reads of
+    ``stored_raw_reads``), and round the elapsed time (kept as it is if exact)."""
+    if isinstance(files, pd.DataFrame):
+        df = files.copy()
+    else:
+        dfs = []
+        for file in files:
+            df = pd.read_csv(file)
+            df["reactor"] = file.name
+            dfs.append(df)
+        df = pd.concat(dfs, ignore_index=True)
     # elapsed time in seconds is rounded (kept as it is if exact)
     if exact:
         df["elapsed_time_in_seconds"] = df["exp_time"].astype(float)
@@ -408,8 +454,9 @@ def process_od_pioreactor(
 
     Parameters
     ----------
-    file : str
-        PioReactor export CSV file containing raw OD data.
+    file : str or pd.DataFrame
+        PioReactor export CSV file containing raw OD data, or the raw reads of
+        ``stored_raw_reads``.
     round_time : int, optional
         Time in seconds to round timestamps, by default 60
     keep_core_data : bool, optional
@@ -422,9 +469,11 @@ def process_od_pioreactor(
         "min", "max", etc.
     aggregate_high_frequency_raw_data : bool, optional
         Whether to aggregate raw OD data before processing when sampling is faster
-        than the minimum sampling interval.
+        than the minimum sampling interval. Ignored with ``exact_timestamps``.
     min_raw_sampling_interval_seconds : int, optional
         Minimum expected sampling interval in seconds, default 15.
+    exact_timestamps : bool, optional
+        Whether to keep each read at its own time: no rounding, no reads merged.
 
     Returns
     -------
@@ -435,7 +484,7 @@ def process_od_pioreactor(
     df_raw_od_data, msg = read_pioreactor_csv(file, round_time, exact=exact_timestamps)
     if exact_timestamps:
         msg += "- Kept the exact timestamps (no rounding).\n"
-    if aggregate_high_frequency_raw_data:
+    if aggregate_high_frequency_raw_data and not exact_timestamps:
         n_before = df_raw_od_data.shape[0]
         df_raw_od_data, was_aggregated, median_interval_seconds = (
             maybe_aggregate_high_frequency_raw_data(
@@ -446,11 +495,11 @@ def process_od_pioreactor(
         )
         if was_aggregated:
             df_raw_od_data["timestamp_rounded"] = round_timestamps(
-                df_raw_od_data["timestamp_localtime"], round_time, exact_timestamps
+                df_raw_od_data["timestamp_localtime"], round_time
             )
             n_after = df_raw_od_data.shape[0]
             msg += (
-                "- Aggregated high-frequency raw OD data sampled every "
+                f"{AGGREGATED_MARKER} sampled every "
                 f"{median_interval_seconds:.1f}s to {min_raw_sampling_interval_seconds}s "
                 f"(rows: {n_before:,d} -> {n_after:,d}).\n"
             )
@@ -493,7 +542,8 @@ def process_od_pioreactor(
     st.session_state["df_raw_od_data"] = df_raw_od_data
     # re-run now with data set
 
-    msg += f"- Wide OD data with rounded timestamps to {round_time} seconds.\n"
+    if not exact_timestamps:
+        msg += f"- Wide OD data with rounded timestamps to {round_time} seconds.\n"
     # wide data of raw data
     # - can be used in plot for visualization,
     # - and in curve fitting (where gaps would be interpolated)

@@ -287,11 +287,62 @@ def test_widen_drops_leaves_out_reads_next_to_each_dilution():
         (7.5, 10.0),
     ]
     assert pipeline.widen_drops(t, [(3.0, 4.0), (5.5, 6.0)], 2) == [(2.0, 7.0)]
-    assert pipeline.widen_drops(t, [(3.2, 3.7)], 1) == [(2.5, 4.5)]
+    # a drop ending between reads: one more read after the end (4.0) is left out
+    assert pipeline.widen_drops(t, [(3.2, 3.7)], 1) == [(2.5, 4.0)]
+    assert pipeline.segments(t, pipeline.widen_drops(t, [(5.2, 5.7)], 3)) == [
+        (0.0, 3.5),
+        (7.0, 10.0),
+    ]
     assert pipeline.segments(t, pipeline.widen_drops(t, [(3.0, 4.0)], 1)) == [
         (0.0, 2.5),
         (4.5, 10.0),
     ]
+
+
+def test_widen_drops_leaves_drops_outside_the_reads_unchanged():
+    # events of the full run, reads of a 5-10 h time window
+    t = np.arange(5, 10.01, 0.5)
+    drops = [(1.0, 1.2), (12.0, 12.3)]
+    assert pipeline.widen_drops(t, drops, 3) == drops
+    assert pipeline.segments(t, pipeline.widen_drops(t, drops, 3)) == [(5.0, 10.0)]
+    # a drop over the first read still trims n more reads
+    assert pipeline.widen_drops(t, [(4.0, 5.0)], 2) == [(4.0, 6.0)]
+
+
+def test_a_reactor_without_reads_has_only_stale_curves(monkeypatch):
+    _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41), "r2": np.ones(41)}, index=t)
+    curves, fits = pipeline.analyse(df, {})
+    empty = df.copy()
+    empty["r1"] = np.nan  # e.g. its own window is outside the global window
+    assert pipeline.curve_series(empty["r1"].dropna(), 0.0, 20.0).empty
+    r1, r2 = (pipeline.curve_id(r, 0.0, 20.0) for r in ("r1", "r2"))
+    assert pipeline.stale_curves(empty, curves) == [r1]
+    assert pipeline.changed_curves(empty, curves) == []
+    new, _, dropped, refitted = pipeline.refresh(empty, curves, fits, {})
+    assert list(new) == [r2] and dropped == [r1] and refitted == []
+
+
+def test_widening_a_trimmed_window_again_keeps_the_curve(monkeypatch):
+    fitted = _fake_fits(monkeypatch)
+    t = np.linspace(0, 20, 41)
+    df = pd.DataFrame({"r1": np.linspace(0.1, 1, 41)}, index=t)
+    curves, fits = pipeline.analyse(df, {}, {"r1": [(10.0, 11.0)]})
+    assert [c["start_inclusive"] for c in curves.values()] == [True, False]
+
+    trimmed = df.loc[5.5:]
+    curves, fits, _, _ = pipeline.refresh(trimmed, curves, fits, {})
+    first = pipeline.curve_id("r1", 5.5, 10.0)
+    curves[first]["used_times"] = [6.0, 7.0]  # lasso selection after the trim
+    fitted.clear()
+
+    # widened again: the curve keeps its reads from 5.5 h, its fit and lasso
+    assert pipeline.changed_curves(df, curves) == []
+    new, _, dropped, refitted = pipeline.refresh(df, curves, fits, {})
+    assert (dropped, refitted, fitted) == ([], [], [])
+    assert pipeline.curve_reads(df, new[first]).index[0] == 5.5
+    assert new[first]["used_times"] == [6.0, 7.0]
 
 
 def test_window_points_span_the_minimum_window_duration():
@@ -326,6 +377,52 @@ def test_min_window_hours_keeps_mu_max_off_short_noise_bursts():
     assert long["window_points"] == 61
     assert abs(long["mu_max"] - 0.3) < abs(short["mu_max"] - 0.3)
     assert abs(long["mu_max"] - 0.3) < 0.1
+
+
+def test_window_points_follow_the_densest_reads():
+    # 10 min spacing, then a stretch of 1 min reads: every window of n reads
+    # must span 0.5 h, also inside the dense stretch
+    t = np.r_[np.arange(0, 2, 1 / 6), np.arange(2, 3, 1 / 60)]
+    n = pipeline.window_points_for(t, {"window_points": 5, "min_window_hours": 0.5})
+    assert n == 31
+    spans = t[n - 1 :] - t[: len(t) - n + 1]
+    assert spans.min() >= 0.5 - 1e-9
+
+
+def test_window_points_cover_a_short_dense_stretch_at_the_end():
+    opts = {"window_points": 3, "min_window_hours": 0.5}
+    # the dense reads at the end span less than 0.5 h themselves
+    t = np.array([0, 1, 1.1, 1.2, 1.3, 1.4])
+    assert pipeline.window_points_for(t, opts) == 6
+    t = np.r_[np.arange(0, 5, 0.25), 5 + np.arange(20) / 60]
+    n = pipeline.window_points_for(t, opts)
+    spans = t[n - 1 :] - t[: len(t) - n + 1]
+    assert n < len(t) and spans.min() >= 0.5 - 1e-9
+    assert (t[n - 2 :] - t[: len(t) - n + 2]).min() < 0.5  # no larger than needed
+
+
+def test_curves_shorter_than_the_minimum_window_are_not_fitted():
+    t = np.arange(20) * 30 / 3600  # 20 reads 30 s apart: 9.5 minutes
+    y = 0.05 * np.exp(0.3 * t)
+    opts = dict(
+        selected_model="sliding_window",
+        lag_cutoff=0.15,
+        exp_cutoff=0.15,
+        phase_boundary_method="threshold",
+        window_points=5,
+        min_data_points=10,
+        min_signal_to_noise=0.0,
+        min_od_increase=0.0,
+        min_growth_rate=0.0,
+        min_fold=1.0,
+        min_window_hours=0.5,
+    )
+    fit, stats = pipeline.fit_curve(t, y, opts)
+    assert fit is None
+    assert "minimum window duration" in stats["no_growth_reason"]
+    assert pipeline.shorter_than_min_window(t, opts)
+    assert not pipeline.shorter_than_min_window(t, {**opts, "min_window_hours": 0})
+    assert not pipeline.shorter_than_min_window(t, {**opts, "selected_model": "spline"})
 
 
 def test_umax_window_at_the_edge_is_flagged():
@@ -363,3 +460,26 @@ def test_input_changes_notice_added_reactors_and_widened_reads():
         added, widened, covered = pipeline.input_changes(covered, df)
         assert (added, widened) == (["2"], ["r1"])
         assert covered == {"r1": {"first": 6.0, "last": 20.0}}
+
+
+def test_moved_dilutions_ignores_trimming_but_not_other_dilutions():
+    s, _ = _turbidostat(seed=1)
+    df = pd.DataFrame({"r1": s})
+    drops = pipeline.detect_dilutions(df)
+    assert len(drops["r1"]) > 5
+    covered = pipeline.run_inputs(df)
+
+    def moved(new, covered=covered):
+        return pipeline.moved_dilutions(new, ["r1"], drops, covered=covered)
+
+    assert moved(df) == [] and moved(df * 1.3) == []
+    # every way of trimming, also through a drop; then widened again
+    for lo in np.arange(3, 8, 0.4):
+        trimmed = df.loc[lo : lo + 15]
+        assert moved(trimmed) == [], lo
+        assert moved(df, pipeline.run_inputs(trimmed)) == [], lo
+    # the same times and reactor, other dilution times
+    shifted = pd.DataFrame({"r1": np.roll(s.to_numpy(), 40)}, index=s.index)
+    assert moved(shifted) == ["r1"]
+    # no dilutions any more
+    assert moved(pd.DataFrame({"r1": np.exp(0.05 * s.index)}, index=s.index)) == ["r1"]

@@ -166,6 +166,30 @@ def read_session_state_zip(zip_bytes: bytes) -> tuple[dict[str, Any] | None, lis
     return values, warnings
 
 
+# Keys that only make sense together with another one, by that key. An archive
+# holding the first replaces the companions too: those it lacks (older sessions, or
+# fits, which are not saved) must not be left over from the previous run.
+COMPANION_KEYS = {
+    "df_rolling": (
+        "df_processed",
+        "applied_time_windows",
+        "is_df_rolling_adjusted",
+        "od_calibration_table",
+        "od_calibration_window",
+        "od_calibration_warnings",
+        "od_is_calibrated",
+    ),
+    "analysis_curves": (
+        "analysis_fits",
+        "analysis_curve",
+        "analysis_inputs",
+        "analysis_events_key",
+        "analysis_detected",
+    ),
+}
+RENAMED_KEYS = {"df_processed_calibrated": "od_is_calibrated"}
+
+
 def restore_session_state_from_zip(
     session_state: MutableMapping[str, Any],
     zip_bytes: bytes,
@@ -176,7 +200,8 @@ def restore_session_state_from_zip(
     The archive is fully parsed before *session_state* is modified: if it is invalid
     or any entry fails to load, the state is left untouched (also when *clear* is
     set). Only a successfully read archive clears (if requested) and updates the
-    state.
+    state. Without *clear*, other keys are kept, except the ones that belong to
+    restored data or a restored analysis (``COMPANION_KEYS``).
 
     Returns a ``(restored, warnings)`` tuple where *restored* is ``True``
     when the state was updated and *warnings* is a list of human-readable
@@ -185,8 +210,16 @@ def restore_session_state_from_zip(
     values, warnings = read_session_state_zip(zip_bytes)
     if values is None:
         return False, warnings
+    for old, new in RENAMED_KEYS.items():
+        if old in values:
+            values.setdefault(new, values.pop(old))
     if clear:
         session_state.clear()
+    for key, companions in COMPANION_KEYS.items():
+        if key in values:
+            for companion in companions:
+                if companion in session_state:
+                    del session_state[companion]
     for key, val in values.items():
         session_state[key] = val
     return True, warnings

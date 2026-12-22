@@ -36,7 +36,7 @@ pip install .
 Start the app from the root of the repository (as it's done on Streamlit Cloud):
 
 ```bash
-streamlit run AutoGrowth/main.py
+streamlit run AutoGrowth/app.py
 ```
 
 ## Development environment for shared ui code

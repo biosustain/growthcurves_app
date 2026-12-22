@@ -10,7 +10,19 @@ ANALYSIS_KEYS = (
     "analysis_curve",
     "analysis_inputs",
     "analysis_events_key",
+    "analysis_detected",
 )
+# Columns of the dilution events file: widget key on the Upload Data page and default
+DILUTION_COLUMNS = {
+    "turbidostat_timestamp_col": "timestamp_localtime",
+    "turbidostat_reactor_col": "pioreactor_unit",
+    "turbidostat_message_col": "message",
+}
+
+
+def dilution_column(key: str) -> str:
+    """Column chosen for the dilution events file, or its default."""
+    return st.session_state.get(key, DILUTION_COLUMNS[key])
 
 
 def page_header_with_help(title: str, help_text: str):
@@ -55,16 +67,24 @@ def events_key() -> str | None:
     if data is None:
         return None
     h = hashlib.sha1(bytes(data))
-    for k in ("start_time", "turbidostat_timestamp_col", "turbidostat_reactor_col"):
-        h.update(repr(ss.get(k)).encode())
+    h.update(repr(ss.get("start_time")).encode())
+    for k in ("turbidostat_timestamp_col", "turbidostat_reactor_col"):  # as read
+        h.update(repr(dilution_column(k)).encode())
     return h.hexdigest()
 
 
-def store_run_inputs(df, dilution_mode: str):
-    """Remember what a new analysis was run on, for ``drop_stale_analysis``."""
+def store_run_inputs(df, dilution_mode: str, detected: dict | None = None):
+    """Remember what a new analysis was run on, for ``drop_stale_analysis``.
+    ``detected``: the drops found in automatic mode, before the margin and any
+    edits of the windows."""
     ss = st.session_state
     ss["analysis_inputs"] = pipeline.run_inputs(df)
     ss["analysis_events_key"] = events_key() if dilution_mode == "events" else None
+    ss["analysis_detected"] = (
+        {"k": float(ss["analysis_detection_k"]), "drops": detected}
+        if dilution_mode == "auto"
+        else None
+    )
 
 
 def _clear_analysis(reason: str):
@@ -83,6 +103,9 @@ def drop_stale_analysis():
 
     - Another dilution events file (for an analysis run on one): the stored
       analysis is cleared, as its windows came from the old file.
+    - Other dilutions detected in the changed readings of a reactor (for an
+      analysis run with automatic detection): the stored analysis is cleared, as
+      its windows would run across the new dilutions.
     - Curves the data no longer covers are removed with their fits; curves
       whose readings changed are refitted with their own settings, which resets
       their lasso selection and manual edits. Both are reported and the curve
@@ -137,6 +160,22 @@ def _refresh_curves(df, curves):
         return
     if not stale and not changed and all("signature" in c for c in curves.values()):
         return
+
+    detected = ss.get("analysis_detected")
+    if changed and detected:
+        moved = pipeline.moved_dilutions(
+            df,
+            sorted({curves[k]["reactor"] for k in changed}),
+            detected["drops"],
+            k=detected["k"],
+            covered=ss.get("analysis_inputs"),
+        )
+        if moved:
+            _clear_analysis(
+                "The dilutions detected in the data changed since the last analysis "
+                f"({', '.join(moved)})"
+            )
+            return
 
     def reactors(ids):
         return ", ".join(sorted({str(curves[k]["reactor"]) for k in ids}))
