@@ -95,6 +95,36 @@ runs Microsoft's signed bootstrapper. This step requires internet. An offline We
 installer variant is not implemented. Installer execution on a clean Windows machine,
 including installation of WebView2 when absent, remains a release check.
 
+## Browser version (website)
+
+`build_web.py` builds a static website that runs AutoGrowth in the browser, using
+[stlite](https://github.com/whitphx/stlite) (Streamlit on Pyodide). There is no server
+and nothing to install; uploaded data stays on the user's computer. The first start
+downloads about 60 MB from public CDNs, so internet access is needed.
+
+```sh
+python packaging/autogrowth/build_web.py --output dist/AutoGrowth-web   # Python 3.11+, uv
+uv run --no-project --with playwright \
+  python packaging/autogrowth/verify_web.py dist/AutoGrowth-web --screenshots dist/AutoGrowth-web-shots
+```
+
+The output contains the landing page (`docs/index.html`), `404.html` and the app in
+`autogrowth/`. `verify_web.py` uses the installed Google Chrome to upload the example
+data, remove outliers with ECOD, fit, plot, and download. The `autogrowth-web.yml`
+workflow builds and tests the website for pull requests, and deploys it from `main` to
+<https://biosustain.github.io/growthcurves_app/autogrowth/>. This requires **Settings >
+Pages > Source** to be set to **GitHub Actions**.
+
+- Streamlit, numpy, pandas and scipy come with the pinned stlite version, so they differ
+  from the desktop locks.
+- numba is not available for Pyodide. `web/numba.py` stands in for it, so that pyod
+  (ECOD) can be imported; its functions then run uncompiled.
+- growthcurves, pyod and growthcurve_app are added as wheels without their dependency
+  lists. New dependencies of these packages have to be added to `REQUIREMENTS` in
+  `build_web.py`.
+- The app runs on one thread in a browser tab, so large files are slower than on the
+  desktop.
+
 ## Running and stopping
 
 The native launcher resolves resources from its own location, never the caller's working
