@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 from plots import plot_calibration, plot_reads
 from process_data import (
+    AGGREGATED_MARKER,
     DEFAULT_OD_ADJUSTMENT_WINDOW,
     REQUIRED_COLUMNS,
     REQUIRED_COLUMNS_NAME_MAP,
@@ -11,12 +12,14 @@ from process_data import (
     calibration_anchors,
     calibration_targets,
     detect_outliers_column,
+    own_reads_rolling_mean,
     process_chibio_data,
     process_od_pioreactor,
     read_od_adjustment_table,
+    stored_raw_reads,
 )
 from reactor_selector import reactor_selector
-from ui_components import DILUTION_COLUMNS, page_header_with_help
+from ui_components import ANALYSIS_KEYS, DILUTION_COLUMNS, page_header_with_help
 
 import growthcurve_app
 from growthcurve_app.session_state import render_restore_session_state_ui
@@ -148,6 +151,28 @@ def callback_clear_raw_data():
             del st.session_state[key]
 
 
+def callback_reactor_type():
+    """Clear what belongs to the previous reactor type: the loaded data, its
+    analysis and the dilution events file (PioReactor only)."""
+    callback_clear_raw_data()
+    ss = st.session_state
+    for key in (
+        *ANALYSIS_KEYS,
+        "analysis_dilutions",
+        "turbidostat_meta_upload_bytes",
+        "turbidostat_meta_upload_name",
+        "analysis_events_seen",
+    ):
+        ss.pop(key, None)
+    if ss.get("analysis_dilution_mode") == "events":
+        # back to batch analysis, with the parameters last set for it
+        del ss["analysis_dilution_mode"]
+        for key in [k for k in ss if str(k).startswith("batch_")]:
+            del ss[key]
+        for key, value in ss.get("analysis_saved_options", {}).get("batch", {}).items():
+            ss[key] = value
+
+
 def elapsed_hours(index: pd.Index) -> pd.Index:
     """Index of the wide data (timestamps or seconds) as hours since the start."""
     if st.session_state["reactor_type"] == "PioReactor":
@@ -173,8 +198,15 @@ def stored_window(stored, lo: float, hi: float) -> tuple[float, float]:
 
 def window_slider(label: str, key: str, stored, lo: float, hi: float, **kwargs):
     """Range slider over [lo, hi] with its value in session state under key; set to
-    the stored window (or the full range) when its value does not fit [lo, hi]."""
-    st.session_state[key] = stored_window(st.session_state.get(key, stored), lo, hi)
+    the stored window (or the full range) when its value does not fit [lo, hi].
+    A window over the full range stays so when the range changes (e.g. the reads
+    get their exact times)."""
+    ss = st.session_state
+    value = ss.get(key, stored)
+    if value is not None and tuple(value) == ss.get(f"{key}_bounds"):
+        value = None
+    ss[key] = stored_window(value, lo, hi)
+    ss[f"{key}_bounds"] = (lo, hi)
     return st.slider(label, lo, hi, key=key, **kwargs)
 
 
@@ -295,7 +327,7 @@ with st.container(border=True, key="card_upload_1"):
         required=True,
         width="stretch",
         # the loaded data is in the format of the previous type
-        on_change=callback_clear_raw_data,
+        on_change=callback_reactor_type,
     )
     st.session_state["reactor_type"] = reactor_type
     od_col, calibration_col, turbidostat_col = st.columns(3, gap="medium")
@@ -474,7 +506,8 @@ with st.container(border=True, key="card_upload_1"):
             help="Column with the event descriptions.",
         )
     # Save bytes and file name to session state for later processing
-    if turbidostat_meta_upload is not None:
+    # (the disabled uploader of another reactor type keeps its file)
+    if turbidostat_meta_upload is not None and reactor_type == "PioReactor":
         # file is only processed on the Growth Analysis page
         st.session_state["turbidostat_meta_upload_bytes"] = (
             turbidostat_meta_upload.getvalue()
@@ -690,10 +723,11 @@ with st.container(border=True, key="card_upload_2"):
             "Aggregate reads faster than 15 s (PioReactor)",
             "aggregate_high_frequency_raw_data",
             st.session_state.get("aggregate_high_frequency_raw_data", False),
-            disabled=reactor_type != "PioReactor",
+            disabled=reactor_type != "PioReactor" or exact_timestamps,
             help=(
                 "If selected, PioReactor raw OD data sampled faster than every 15 "
-                "seconds is aggregated to 15-second time bins before processing."
+                "seconds is aggregated to 15-second time bins before processing. "
+                "Not used with exact timestamps."
             ),
         )
     st.divider()
@@ -732,22 +766,42 @@ with st.container(border=True, key="card_upload_2"):
             # keyed by its bounds, so an unrestricted reactor follows the global
             # window; its own window is shown clipped to the bounds
             key = f"time_window_{reactor}_{lo!r}_{hi!r}"
-            if clip_window(ranges.get(reactor), lo, hi) is None:
-                ranges.pop(reactor, None)  # outside the global window: no reads
-            with reactor_col:
-                r_min, r_max = window_slider(
-                    f"Time window for {reactor} (hours)",
-                    key,
-                    clip_window(ranges.get(reactor), lo, hi),
-                    lo,
-                    hi,
-                    on_change=store_reactor_window,
-                    args=(reactor, key, lo, hi),
-                    help=(
-                        "Bounded by the global time window. Reads outside are left "
-                        "out of the analysis of this reactor."
-                    ),
+            clipped = clip_window(ranges.get(reactor), lo, hi)
+            if reactor in ranges and clipped is None:
+                # kept: it applies again when the global window is widened
+                r_min, r_max = ranges[reactor]
+                reactor_col.button(
+                    f"Reset the time window of {reactor}",
+                    key="reset_reactor_window",
+                    on_click=ranges.pop,
+                    args=(reactor, None),
+                    help="Use the global time window for this reactor.",
                 )
+            else:
+                with reactor_col:
+                    r_min, r_max = window_slider(
+                        f"Time window for {reactor} (hours)",
+                        key,
+                        clipped,
+                        lo,
+                        hi,
+                        on_change=store_reactor_window,
+                        args=(reactor, key, lo, hi),
+                        help=(
+                            "Bounded by the global time window. Reads outside are left "
+                            "out of the analysis of this reactor."
+                        ),
+                    )
+        outside = [
+            f"{r} ({a:.2f}-{b:.2f} h)"
+            for r, (a, b) in ranges.items()
+            if r in df_wide_raw_od_data.columns and (b < min_t or a > max_t)
+        ]
+        if outside:
+            reactor_col.warning(
+                "No reads to analyse, as the reactor's own time window is outside the "
+                f"global time window: {', '.join(outside)}."
+            )
         lo_t, hi_t = max(min_t, r_min), min(max_t, r_max)
         plot_col.plotly_chart(
             plot_reads(
@@ -925,6 +979,54 @@ if file and (new_upload or button_pressed):
         # rerun so the form lists the uploaded reactors
         st.rerun()
 
+elif button_pressed and df_wide_raw_od_data is not None:
+    # No file (restored session, or after visiting another page): apply the time
+    # options to the raw reads kept in the session
+    raw_reads = stored_raw_reads(df_raw_od_data, reactor_type)
+    aggregated = [ln for ln in msg.splitlines() if ln.startswith(AGGREGATED_MARKER)]
+    if raw_reads is None or (
+        aggregated and (exact_timestamps or not aggregate_high_frequency_raw_data)
+    ):
+        if exact_timestamps or aggregated:
+            st.warning(
+                "The time options were not changed: the session does not hold the "
+                "original read times"
+                + (" (reads were aggregated to 15 s)" if aggregated else "")
+                + ". Upload the original OD file to apply them."
+            )
+    else:
+        labels = {str(c): c for c in df_wide_raw_od_data.columns}
+        if reactor_type == "Chi.Bio":
+            df_raw_od_data, df_wide_raw_od_data, msg = process_chibio_data(
+                files=raw_reads,
+                round_time=round_time,
+                keep_core_data=keep_core_data,
+                exact_timestamps=exact_timestamps,
+            )
+        else:
+            df_raw_od_data, df_wide_raw_od_data, msg = process_od_pioreactor(
+                file=raw_reads,
+                round_time=round_time,
+                keep_core_data=keep_core_data,
+                aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
+                aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
+                aggregate_high_frequency_raw_data=aggregate_high_frequency_raw_data,
+                exact_timestamps=exact_timestamps,
+            )
+        msg += "".join(f"{line}\n" for line in aggregated)  # done when loading
+        # numeric reactor names are text in the wide data of a restored session
+        df_wide_raw_od_data = df_wide_raw_od_data.rename(
+            columns=lambda c: labels.get(str(c), c)
+        )
+        st.session_state["df_raw_od_data"] = df_raw_od_data
+        st.session_state["df_wide_raw_od_data"] = df_wide_raw_od_data
+        st.session_state["upload_loading_summary_msg"] = msg
+
+if button_pressed and windows is not None and windows[0] == (t0, t1):
+    # full range of the data before the time options were applied
+    hours = elapsed_hours(df_wide_raw_od_data.index)
+    windows = ((float(hours.min()), float(hours.max())), windows[1])
+
 ### Apply option from form #############################################################
 if button_pressed:
     if od_adjustment_read_failed:
@@ -1052,12 +1154,8 @@ if button_pressed:
         # then compute centered rolling mean over non-missing values
         temp = df_wide_raw_od_data_filtered.mask(mask_negative)
         if exact_timestamps:  # over each reactor's own reads
-            rolling_mean = temp.apply(
-                lambda c: c.dropna()
-                .rolling(window=window, min_periods=1, center=True)
-                .mean()
-                .reindex(c.index)
-                .interpolate(limit_area="inside")
+            rolling_mean = df_wide_raw_od_data_filtered.apply(
+                own_reads_rolling_mean, window=window
             )
         else:
             rolling_mean = temp.rolling(
