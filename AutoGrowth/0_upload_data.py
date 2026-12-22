@@ -640,7 +640,8 @@ with st.container(border=True, key="card_upload_2"):
             help=(
                 "Green: included. Red: excluded. Click or drag across reactors to "
                 "exclude them, or to include them again when starting on an excluded "
-                "reactor."
+                "reactor. With the keyboard: Tab to the grid, arrow keys to move, Space "
+                "to change a reactor. Ctrl/Cmd+Home, then Space, includes all."
             ),
         )
         if df_wide_raw_od_data is None:

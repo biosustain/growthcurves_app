@@ -7,8 +7,10 @@ selects whole rows or columns; the corner cell selects the whole plate.
 
 Keyboard: Tab focuses the plate, arrow keys move between wells and headers, and
 Enter or Space paints the focused well (or its row / column / the whole plate)
-like a click. Each well exposes its state as its accessible name and
-``aria-selected``.
+like a click. Ctrl/Cmd+Home moves to the corner; on a plate without row letters and
+column numbers, so do Up and Left from the wells at the edge. For screen readers the
+plate is a grid of rows with headers, and each well exposes its state as its
+accessible name and ``aria-selected``.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from typing import Any
 import streamlit as st
 
 _HTML = """
-<div class="plate" role="grid" aria-label="Plate map"></div>
+<div class="plate" role="grid" aria-multiselectable="true" aria-label="Plate map"></div>
 """
 
 _CSS = """
@@ -35,6 +37,8 @@ _CSS = """
     font-size: 0.82rem;
     color: #262730;
 }
+/* rows for screen readers only: the wells stay items of the plate's grid */
+.row { display: contents; }
 .hdr {
     display: flex;
     align-items: center;
@@ -45,7 +49,21 @@ _CSS = """
     border-radius: 4px;
 }
 .hdr:hover { background: rgba(37, 99, 235, 0.08); }
-.corner { cursor: pointer; }
+.corner { cursor: pointer; position: relative; }
+/* the corner is empty, and has no height on a plate without column numbers */
+.corner:focus-visible::after {
+    content: "All";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    line-height: 1.5rem;
+    text-align: center;
+    font-size: 0.75rem;
+    border-radius: 4px;
+    background: #1d4ed8;
+    color: #fff;
+}
 .cell {
     aspect-ratio: 1 / var(--aspect);
     display: flex;
@@ -128,32 +146,44 @@ export default function (component) {
   // Rebuild the 13 x 9 grid from the data sent by Python on every run
   grid.textContent = ""
   const els = []
+  const addRow = () => {
+    const row = document.createElement("div")
+    row.className = "row"
+    row.setAttribute("role", "row")
+    grid.appendChild(row)
+    return row
+  }
+  const head = addRow()
   const corner = document.createElement("div")
   corner.className = "hdr corner"
   corner.dataset.kind = "all"
   corner.title = "Select the whole plate"
+  corner.setAttribute("role", "columnheader")
   corner.dataset.x = -1
   corner.dataset.y = -1
-  grid.appendChild(corner)
+  head.appendChild(corner)
   cols.forEach((c, x) => {
     const h = document.createElement("div")
     h.className = "hdr"
     h.textContent = c
     h.dataset.kind = "col"
     h.dataset.x = x
-    h.title = "Select column " + c
+    h.title = "Select column " + (c || x + 1)
+    h.setAttribute("role", "columnheader")
     h.dataset.y = -1
-    grid.appendChild(h)
+    head.appendChild(h)
   })
   for (let y = 0; y < nR; y++) {
+    const row = addRow()
     const rh = document.createElement("div")
     rh.className = "hdr"
     rh.textContent = rows[y]
     rh.dataset.kind = "row"
     rh.dataset.y = y
-    rh.title = "Select row " + rows[y]
+    rh.title = "Select row " + (rows[y] || y + 1)
+    rh.setAttribute("role", "rowheader")
     rh.dataset.x = -1
-    grid.appendChild(rh)
+    row.appendChild(rh)
     els.push([])
     for (let x = 0; x < nC; x++) {
       const cell = cells[y][x]
@@ -167,9 +197,9 @@ export default function (component) {
       if (cell.border) el.style.borderColor = cell.border
       if (cell.tooltip) el.dataset.tip = cell.tooltip
       el.setAttribute("role", "gridcell")
-      el.setAttribute("aria-label", cell.tooltip || cell.label || "empty")
+      el.setAttribute("aria-label", cell.description || cell.tooltip || cell.label || "empty")
       el.setAttribute("aria-selected", String(isActive(cell)))
-      grid.appendChild(el)
+      row.appendChild(el)
       els[y].push(el)
     }
   }
@@ -185,10 +215,7 @@ export default function (component) {
   const at = (x, y) => targets.find((el) => +el.dataset.x === x && +el.dataset.y === y)
   targets.forEach((el) => {
     if (!data.interactive) return
-    if (el.dataset.kind !== "cell") {
-      el.setAttribute("role", "button")
-      el.setAttribute("aria-label", el.title)
-    }
+    if (el.dataset.kind !== "cell") el.setAttribute("aria-label", el.title)
     el.tabIndex = -1
   })
   const focusAt = (x, y, move) => {
@@ -295,8 +322,16 @@ export default function (component) {
       ev.preventDefault()
       let nx = x + step[0], ny = y + step[1]
       // skip header cells without text (e.g. the reactor grid has no labels)
-      while (at(nx, ny) && !visible(at(nx, ny))) { nx += step[0]; ny += step[1] }
-      focusAt(nx, ny, true)
+      let skipped = false
+      while (at(nx, ny) && !visible(at(nx, ny))) { nx += step[0]; ny += step[1]; skipped = true }
+      if (!focusAt(nx, ny, true) && skipped) {
+        // only empty headers that way: to the corner, or from it to the first well
+        if (t.dataset.kind === "all") focusAt(0, 0, true)
+        else focusAt(-1, -1, true)
+      }
+    } else if (ev.key === "Home" && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault()
+      focusAt(-1, -1, true)
     } else if (ev.key === "Home" || ev.key === "End") {
       ev.preventDefault()
       focusAt(ev.key === "Home" ? 0 : nC - 1, Math.max(y, 0), true)
@@ -355,7 +390,7 @@ def plate_painter(
     """Render the drag-to-paint plate map.
 
     cells: per well dict with label and color, and optionally border, tooltip,
-        group, blank, fixed_blank (blank from the plate map), painted (blank
+        description (accessible name, default: tooltip or label), group, blank, fixed_blank (blank from the plate map), painted (blank
         painted by the user) and included (missing keys are empty / False). When active_group is blank_option, strokes mark
         or unmark blanks instead of changing groups. on_paint runs (before the script body) when a stroke
         finishes; read the rectangle from ``st.session_state[key].painted`` as
