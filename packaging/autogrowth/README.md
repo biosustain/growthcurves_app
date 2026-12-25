@@ -122,6 +122,10 @@ Pages > Source** to be set to **GitHub Actions**.
 - growthcurves, pyod and growthcurve_app are added as wheels without their dependency
   lists. New dependencies of these packages have to be added to `REQUIREMENTS` in
   `build_web.py`.
+- Python shares one thread with the messages to the page, so `AutoGrowth/web_spinner.py`
+  pauses briefly to send a spinner before a computation. This needs a browser that can
+  suspend WebAssembly (JSPI, e.g. Chrome and Edge from version 137); others show no
+  spinner. `verify_web.py` checks that spinners appear.
 - The app runs on one thread in a browser tab, so large files are slower than on the
   desktop.
 

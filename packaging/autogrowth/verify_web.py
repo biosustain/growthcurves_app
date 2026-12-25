@@ -23,6 +23,21 @@ START_TIMEOUT = 600_000  # ms; the first start downloads about 60 MB
 PREFIX = "/growthcurves_app"  # GitHub Pages serves the site below the repo name
 
 
+# Text and times of the spinners drawn on the page, in window.spinners.
+RECORD_SPINNERS = """() => {
+  window.spinners = [];
+  window.spinnerObserver?.disconnect();
+  window.spinnerObserver = new MutationObserver(() => {
+    const element = document.querySelector('[data-testid="stSpinner"]');
+    const last = window.spinners.at(-1);
+    if (element && (!last || last.hidden))
+      window.spinners.push({ text: element.innerText, shown: performance.now() });
+    else if (!element && last && !last.hidden) last.hidden = performance.now();
+  });
+  window.spinnerObserver.observe(document.body, { childList: true, subtree: true });
+}"""
+
+
 class PagesHandler(SimpleHTTPRequestHandler):
     """Serve files like GitHub Pages: below a prefix, with a custom 404 page."""
 
@@ -60,6 +75,18 @@ def check_app(page, url, screenshots):
             page.screenshot(path=screenshots / f"{name}.png", full_page=True)
         print(f"{time.monotonic() - started:6.1f} s  {name}", flush=True)
 
+    def click_and_see_spinner(button, text):
+        # Spinners can be short, so record them in the page instead of polling.
+        page.evaluate(RECORD_SPINNERS)
+        page.get_by_role("button", name=button).click()
+        page.wait_for_function(
+            "text => window.spinners.some(s => s.text.includes(text) && s.hidden)",
+            arg=text,
+        )
+        for spinner in page.evaluate("window.spinners"):
+            seconds = (spinner["hidden"] - spinner["shown"]) / 1000
+            print(f"{'':8}  spinner for {seconds:.1f} s: {spinner['text']}")
+
     def open_page(title):
         page.get_by_role("link", name=title, exact=True).first.click()
         expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
@@ -92,7 +119,7 @@ def check_app(page, url, screenshots):
     # ECOD does not accept missing values.
     page.get_by_text(re.compile("^Impute missing")).click()
     step("impute")
-    page.get_by_role("button", name="Apply options to uploaded data").click()
+    click_and_see_spinner("Apply options to uploaded data", "Applying ECOD")
     expect(
         page.get_by_role("heading", name="Processing summary of OD readings")
     ).to_be_visible()
@@ -100,7 +127,7 @@ def check_app(page, url, screenshots):
     step("process")
 
     open_page("Growth Analysis")
-    page.get_by_role("button", name="Run Analysis").click()
+    click_and_see_spinner("Run Analysis", "Fitting curves")
     expect(
         page.get_by_role("heading", name="Step 3. Summary and Downloads")
     ).to_be_visible()
@@ -116,11 +143,11 @@ def check_app(page, url, screenshots):
     step("comparative-plots")
 
     open_page("Downloads")
-    page.get_by_role("button", name="Store QurvE format data").click()
+    click_and_see_spinner("Store QurvE format data", "Converting to QurvE")
     with page.expect_download() as download:
         page.get_by_role("button", name="Download QurvE format data").click()
     assert zipfile.is_zipfile(download.value.path()), "QurvE file is not an xlsx"
-    page.get_by_role("button", name="Prepare session state download").click()
+    click_and_see_spinner("Prepare session state download", "Building session")
     with page.expect_download() as download:
         page.get_by_role("button", name="Download session state ZIP").click()
     session = Path(download.value.path()).read_bytes()
