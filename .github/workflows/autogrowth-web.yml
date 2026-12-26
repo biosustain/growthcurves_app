@@ -1,0 +1,65 @@
+name: AutoGrowth website
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test website
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.24"
+          enable-cache: false
+      - name: Set version from this commit
+        run: scripts/update_version.sh
+      - name: Build website
+        run: python packaging/autogrowth/build_web.py --output dist/AutoGrowth-web
+      # Uses the Google Chrome installed on GitHub's runners.
+      - name: Test website in Chrome
+        run: >-
+          uv run --no-project --with playwright
+          python packaging/autogrowth/verify_web.py dist/AutoGrowth-web
+          --screenshots screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autogrowth-web-screenshots
+          path: screenshots
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/AutoGrowth-web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
