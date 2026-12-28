@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from pathlib import Path
 
 import streamlit as st
@@ -23,6 +24,12 @@ if not getattr(st.plotly_chart, "_svg_default", False):
 
     _plotly_chart._svg_default = True
     st.plotly_chart = _plotly_chart
+
+
+if sys.platform == "emscripten":  # browser version (stlite)
+    from web_spinner import patch_spinner
+
+    patch_spinner()
 
 
 def _git_version(app_dir: Path) -> str | None:

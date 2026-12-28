@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AutoGrowth</title>
+    <link rel="icon" href="./files/AutoGrowth/logo.svg" />
+    <link rel="stylesheet" href="@STLITE@/stlite.css" />
+    <style>
+      #loading {
+        font-family: "Source Sans Pro", "Helvetica Neue", Arial, sans-serif;
+        color: #262730;
+        max-width: 36rem;
+        margin: 20vh auto 0;
+        padding: 0 1rem;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="loading">
+      <h1>AutoGrowth is starting</h1>
+      <p>
+        The app runs entirely in your browser, and your data stays on your
+        computer. The first start downloads about 60 MB and can take a minute or
+        more; later starts are faster.
+      </p>
+      <noscript><p>JavaScript is needed to run the app.</p></noscript>
+      <p id="loading-error" role="alert"></p>
+    </div>
+    <div id="root"></div>
+    <script type="module">
+      const loading = document.getElementById("loading");
+      const root = document.getElementById("root");
+      // Remove the message once the app itself has rendered something.
+      new MutationObserver((_, observer) => {
+        if (root.querySelector('[data-testid="stHeading"]')) {
+          loading.remove();
+          observer.disconnect();
+        }
+      }).observe(root, { childList: true, subtree: true });
+
+      try {
+        const { mount } = await import("@STLITE@/stlite.js");
+        const options = await (await fetch("./app.json")).json();
+        const absolute = (path) => new URL(path, document.baseURI).href;
+        mount(
+          {
+            ...options,
+            files: Object.fromEntries(
+              options.files.map((name) => [
+                name,
+                { url: absolute(`files/${encodeURI(name)}`) },
+              ]),
+            ),
+            requirements: [
+              ...options.wheels.map((name) =>
+                absolute(`wheels/${encodeURIComponent(name)}`),
+              ),
+              ...options.requirements,
+            ],
+          },
+          root,
+        );
+      } catch (error) {
+        document.getElementById("loading-error").textContent =
+          `The app could not be loaded (${error}). Check the internet connection and reload.`;
+      }
+    </script>
+  </body>
+</html>

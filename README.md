@@ -39,6 +39,10 @@ Start the app from the root of the repository (as it's done on Streamlit Cloud):
 streamlit run AutoGrowth/app.py
 ```
 
+AutoGrowth also runs entirely in the browser, without a server or installation:
+<https://biosustain.github.io/growthcurves_app/autogrowth/>. See the
+[packaging notes](packaging/autogrowth/README.md#browser-version-website).
+
 ## Development environment for shared ui code
 
 Install package so that new code is picked up in a restared python interpreter:
