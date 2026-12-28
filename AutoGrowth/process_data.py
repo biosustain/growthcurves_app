@@ -402,11 +402,54 @@ def drop_na_pioreactor_raw_od_data(
     return df_raw_od_data, N_dropped
 
 
+def pivot_reads(
+    df: pd.DataFrame,
+    index: str,
+    columns: str,
+    values: str,
+    round_time: int,
+    aggregate: bool = True,
+    method: str = "mean",
+) -> pd.DataFrame:
+    """Wide data (one column per reactor) of the long reads. Reads of a reactor at
+    the same (rounded) time are aggregated using method; if aggregate is False, the
+    app stops with an error instead."""
+    try:
+        return df.pivot(index=index, columns=columns, values=values)
+    except ValueError as e:
+        st.error(
+            "Rounding produced duplicated timepoints in reactors; "
+            f"consider decreasing the rounding time below {round_time} seconds."
+        )
+        if not aggregate:
+            # Clear potentially stale wide/derived data before stopping to avoid
+            # inconsistencies with the current df_raw_od_data.
+            st.session_state["df_wide_raw_od_data"] = None
+            st.session_state["df_wide_raw_od_data_filtered"] = None
+            st.info(
+                "Consider aggregating duplicated timepoints if you do not "
+                "want to decrease the rounding time."
+            )
+            with st.expander("Show error details"):
+                st.write(e)
+                st.write(df)
+            st.stop()
+        st.warning(f"Aggregating duplicated timepoint using the {method}.")
+        return (
+            df.groupby([index, columns], sort=False)[values]
+            .agg(method)
+            .reset_index()
+            .pivot(index=index, columns=columns, values=values)
+        )
+
+
 def process_chibio_data(
     files: list[Path],
     round_time: int = 60,
     keep_core_data: bool = True,
     exact_timestamps: bool = False,
+    aggregate_duplicated_rounded_timepoint: bool = True,
+    aggregate_duplicated_rounded_timepoint_method: str = "mean",
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     df, msg = read_chibio_csv(files, round_time, exact=exact_timestamps)
     df, N_dropped = drop_na_pioreactor_raw_od_data(
@@ -423,8 +466,14 @@ def process_chibio_data(
                 "od_measured",
             ]
         ]
-    df_wide = df.pivot(
-        index="elapsed_time_in_seconds", columns="reactor", values="od_measured"
+    df_wide = pivot_reads(
+        df,
+        index="elapsed_time_in_seconds",
+        columns="reactor",
+        values="od_measured",
+        round_time=round_time,
+        aggregate=aggregate_duplicated_rounded_timepoint,
+        method=aggregate_duplicated_rounded_timepoint_method,
     )
     if not exact_timestamps:
         msg += f"- Elapsed time rounded to {round_time} seconds.\n"
@@ -553,47 +602,15 @@ def process_od_pioreactor(
             f"- Dropped {N_dropped:,d} rows with missing values in core columns "
             "(timestamp_rounded, pioreactor_unit, od_reading).\n"
         )
-    try:
-        df_wide_raw_od_data = df_raw_od_data.pivot(
-            index="timestamp_rounded",
-            columns="pioreactor_unit",
-            values="od_reading",
-        )
-    except ValueError as e:
-        st.error(
-            "Rounding produced duplicated timepoints in reactors; "
-            f"consider decreasing the rounding time below {round_time} seconds."
-        )
-        if not aggregate_duplicated_rounded_timepoint:
-            # Clear potentially stale wide/derived data before stopping to avoid
-            # inconsistencies with the current df_raw_od_data.
-            st.session_state["df_wide_raw_od_data"] = None
-            st.session_state["df_wide_raw_od_data_filtered"] = None
-            st.info(
-                "Consider aggregating duplicated timepoints if you do not "
-                "want to decrease the rounding time."
-            )
-            with st.expander("Show error details"):
-                st.write(e)
-                st.write(df_raw_od_data)
-            st.stop()
-        st.warning(
-            "Aggregating duplicated timepoint using "
-            f"the {aggregate_duplicated_rounded_timepoint_method}."
-        )
-
-        df_wide_raw_od_data = (
-            df_raw_od_data.groupby(
-                ["timestamp_rounded", "pioreactor_unit"], sort=False
-            )["od_reading"]
-            .agg(aggregate_duplicated_rounded_timepoint_method)
-            .reset_index()
-        )
-        df_wide_raw_od_data = df_wide_raw_od_data.pivot(
-            index="timestamp_rounded",
-            columns="pioreactor_unit",
-            values="od_reading",
-        )
+    df_wide_raw_od_data = pivot_reads(
+        df_raw_od_data,
+        index="timestamp_rounded",
+        columns="pioreactor_unit",
+        values="od_reading",
+        round_time=round_time,
+        aggregate=aggregate_duplicated_rounded_timepoint,
+        method=aggregate_duplicated_rounded_timepoint_method,
+    )
     msg += timepoint_reduction_summary(df_raw_od_data.shape[0], df_wide_raw_od_data)
     df_raw_od_data = df_raw_od_data.rename(
         columns=REQUIRED_COLUMNS_NAME_MAP["PioReactor"]

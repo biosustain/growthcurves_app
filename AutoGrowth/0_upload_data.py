@@ -954,6 +954,8 @@ if file and (new_upload or button_pressed):
             round_time=round_time,
             keep_core_data=keep_core_data,
             exact_timestamps=exact_timestamps,
+            aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
+            aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
         )
     elif reactor_type == "PioReactor":
         try:
@@ -1026,6 +1028,8 @@ elif button_pressed and df_wide_raw_od_data is not None:
                 round_time=round_time,
                 keep_core_data=keep_core_data,
                 exact_timestamps=exact_timestamps,
+                aggregate_duplicated_rounded_timepoint=aggregate_duplicated_rounded_timepoint,
+                aggregate_duplicated_rounded_timepoint_method=aggregate_duplicated_rounded_timepoint_method,
             )
         else:
             df_raw_od_data, df_wide_raw_od_data, msg = process_od_pioreactor(
