@@ -5,6 +5,7 @@ uv run --no-project --with playwright python packaging/autogrowth/verify_web.py 
 """
 
 import argparse
+import csv
 import functools
 import io
 import re
@@ -153,6 +154,25 @@ def check_app(page, url, screenshots):
     session = Path(download.value.path()).read_bytes()
     assert zipfile.ZipFile(io.BytesIO(session)).namelist()
     step("downloads")
+
+    # Last, as a failed download can replace the app by an error page of the browser.
+    tables = page.locator(".st-key-card_downloads_tables")
+    buttons = tables.get_by_test_id("stDownloadButton").get_by_role("button")
+    expect(buttons).to_have_count(4)  # one per data processing step
+    for number in range(4):
+        button = buttons.nth(number)
+        label = button.get_by_test_id("stMarkdownContainer").inner_text()
+        name = " ".join(label.split())
+        try:
+            with page.expect_download(timeout=10_000) as download:
+                button.click()
+            path = download.value.path()
+        except PlaywrightTimeout as error:
+            raise AssertionError(f"No file from button: {name}") from error
+        with open(path, encoding="utf-8", newline="") as file:
+            header, *rows = csv.reader(file)
+        assert len(header) > 1 and rows, f"No data table from button: {name}"
+    step("download-tables")
 
     # Reloading a page of the app restarts it, instead of showing "not found".
     assert page.url != url
