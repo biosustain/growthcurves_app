@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Page not found</title>
+    <script>
+      // The app's pages (e.g. /autogrowth/downloads) exist only while it runs, so
+      // reloading one ends up here: go back to the start of the app.
+      const app = location.pathname.match(/^(.*\/autogrowth\/)./);
+      if (app) location.replace(app[1]);
+    </script>
+  </head>
+  <body>
+    <p>Page not found.</p>
+  </body>
+</html>

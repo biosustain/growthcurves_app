@@ -36,8 +36,12 @@ pip install .
 Start the app from the root of the repository (as it's done on Streamlit Cloud):
 
 ```bash
-streamlit run AutoGrowth/main.py
+streamlit run AutoGrowth/app.py
 ```
+
+AutoGrowth also runs entirely in the browser, without a server or installation:
+<https://biosustain.github.io/growthcurves_app/autogrowth/>. See the
+[packaging notes](packaging/autogrowth/README.md#browser-version-website).
 
 ## Development environment for shared ui code
 
@@ -53,16 +57,23 @@ This repository uses a hybrid strategy:
 
 - The shared package `growthcurve-app` uses git-tag based versioning via `setuptools_scm`.
 - Each app keeps its own version in a local `VERSION` file.
+- AutoGrowth's version is `<YY.M.D>+<short-hash>` of the built commit (e.g. `26.11.23+bf5b7e2`). CI writes it into `AutoGrowth/VERSION` before packaging; a git checkout reads it at runtime. The committed file is a `0.0.0+dev` placeholder.
 
 Current app version files:
 
 - `AutoGrowth/VERSION`
 - `MicroGrowth/VERSION`
 
-Bump app version (choose):
+Preview or override the AutoGrowth version locally (don't commit the result):
 
 ```bash
-bump-my-version bump patch --config-file .bumpversion-autogrowth.toml
+scripts/update_version.sh
+scripts/update_version.sh 26.11.23+abc1234
+```
+
+Bump the MicroGrowth version:
+
+```bash
 bump-my-version bump patch --config-file .bumpversion-microgrowth.toml
 ```
 

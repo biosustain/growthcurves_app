@@ -126,13 +126,16 @@ def _ui_method_params_upload_style(
     default_window_points=5,
     window_step_size=1,
     default_smooth=0.0,
+    default_window_hours=0.0,
 ):
     """Render method-specific controls (window size or spline mode).
 
-    Returns ``(window_points, smooth)`` where ``smooth`` is ``"auto"`` or a positive
-    float, as accepted by ``growthcurves.non_parametric.fit_spline``.
+    Returns ``(window_points, smooth, min_window_hours)`` where ``smooth`` is
+    ``"auto"`` or a positive float, as accepted by
+    ``growthcurves.non_parametric.fit_spline``.
     """
     window_points = default_window_points
+    min_window_hours = float(default_window_hours)
     smooth = "auto"
     try:
         manual_smooth = float(default_smooth)
@@ -152,6 +155,21 @@ def _ui_method_params_upload_style(
                     "the window length adapts to the noise in the data"
                 ),
                 key="batch_window_points",
+            )
+            min_window_hours = st.number_input(
+                "Minimum window duration (hours)",
+                min_value=0.0,
+                value=float(default_window_hours),
+                step=0.05,
+                format="%.2f",
+                help=(
+                    "Raises the minimum window size so each window spans at least "
+                    "this time, whatever the read interval. With reads every 30 s, "
+                    "5 points span only 2 minutes and μmax follows the noise. "
+                    "Windows (and curves) shorter than this are not fitted: such "
+                    "curves are reported as no growth. 0 uses the points only."
+                ),
+                key="batch_min_window_hours",
             )
 
         if growth_method == "Spline":
@@ -184,7 +202,7 @@ def _ui_method_params_upload_style(
                 )
                 smooth = float(smooth_value) if smooth_value > 0 else "auto"
 
-    return int(window_points), smooth
+    return int(window_points), smooth, float(min_window_hours)
 
 
 def _ui_qc_filters_upload_style(
@@ -474,6 +492,7 @@ def render_upload_style_analysis_options(
     min_growth_rate_default=0.001,
     min_fold_default=1.5,
     default_smooth=0.0,
+    default_window_hours=0.0,
 ):
     """Render curve fitting options laid out as on the MicroGrowth upload page."""
     # Two columns: model options | how the selected method calculates parameters
@@ -483,7 +502,7 @@ def render_upload_style_analysis_options(
         model_family, growth_method, model_type, param_col = (
             _ui_model_selection_upload_style()
         )
-        window_points, smooth_mode = _ui_method_params_upload_style(
+        window_points, smooth_mode, min_window_hours = _ui_method_params_upload_style(
             growth_method,
             param_col,
             min_window_points,
@@ -491,6 +510,7 @@ def render_upload_style_analysis_options(
             default_window_points,
             window_step_size,
             default_smooth,
+            default_window_hours,
         )
 
         st.write("")
@@ -530,6 +550,7 @@ def render_upload_style_analysis_options(
     return {
         "selected_model": selected_model,
         "window_points": window_points,
+        "min_window_hours": min_window_hours,
         "phase_boundary_method": PHASE_BOUNDARY_METHOD,
         "lag_cutoff": UNUSED_CUTOFF,
         "exp_cutoff": UNUSED_CUTOFF,

@@ -4,6 +4,13 @@ Pressing on a well and dragging previews a rectangle in the browser; releasing
 emits one ``painted`` trigger with the rectangle, so Python only reruns once per
 stroke. Pressing a row letter or column number (or dragging across several)
 selects whole rows or columns; the corner cell selects the whole plate.
+
+Keyboard: Tab focuses the plate, arrow keys move between wells and headers, and
+Enter or Space paints the focused well (or its row / column / the whole plate)
+like a click. Ctrl/Cmd+Home moves to the corner; on a plate without row letters and
+column numbers, so do Up and Left from the wells at the edge. For screen readers the
+plate is a grid of rows with headers, and each well exposes its state as its
+accessible name and ``aria-selected``.
 """
 
 from __future__ import annotations
@@ -14,7 +21,7 @@ from typing import Any
 import streamlit as st
 
 _HTML = """
-<div class="plate" role="grid" aria-label="Plate map"></div>
+<div class="plate" role="grid" aria-multiselectable="true" aria-label="Plate map"></div>
 """
 
 _CSS = """
@@ -30,6 +37,8 @@ _CSS = """
     font-size: 0.82rem;
     color: #262730;
 }
+/* rows for screen readers only: the wells stay items of the plate's grid */
+.row { display: contents; }
 .hdr {
     display: flex;
     align-items: center;
@@ -40,7 +49,21 @@ _CSS = """
     border-radius: 4px;
 }
 .hdr:hover { background: rgba(37, 99, 235, 0.08); }
-.corner { cursor: pointer; }
+.corner { cursor: pointer; position: relative; }
+/* the corner is empty, and has no height on a plate without column numbers */
+.corner:focus-visible::after {
+    content: "All";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    line-height: 1.5rem;
+    text-align: center;
+    font-size: 0.75rem;
+    border-radius: 4px;
+    background: #1d4ed8;
+    color: #fff;
+}
 .cell {
     aspect-ratio: 1 / var(--aspect);
     display: flex;
@@ -79,6 +102,11 @@ _CSS = """
     box-shadow: inset 0 0 0 999px rgba(255, 255, 255, 0.45);
 }
 .plate.locked .cell, .plate.locked .hdr { cursor: default; }
+.cell:focus-visible, .hdr:focus-visible {
+    outline: 3px solid #1d4ed8;
+    outline-offset: 1px;
+    z-index: 2;
+}
 """
 
 _JS = """
@@ -102,6 +130,10 @@ function recolour(el, cell, groupColors) {
 
 export default function (component) {
   const { data, parentElement, setTriggerValue } = component
+  // a well counts as selected when it is in the active group (or a blank)
+  const isActive = (cell) => data.active_group === data.blank_option
+    ? !!cell.blank
+    : cell.group === data.active_group
   const grid = parentElement.querySelector(".plate")
   if (!grid || !data) return
 
@@ -114,28 +146,44 @@ export default function (component) {
   // Rebuild the 13 x 9 grid from the data sent by Python on every run
   grid.textContent = ""
   const els = []
+  const addRow = () => {
+    const row = document.createElement("div")
+    row.className = "row"
+    row.setAttribute("role", "row")
+    grid.appendChild(row)
+    return row
+  }
+  const head = addRow()
   const corner = document.createElement("div")
   corner.className = "hdr corner"
   corner.dataset.kind = "all"
   corner.title = "Select the whole plate"
-  grid.appendChild(corner)
+  corner.setAttribute("role", "columnheader")
+  corner.dataset.x = -1
+  corner.dataset.y = -1
+  head.appendChild(corner)
   cols.forEach((c, x) => {
     const h = document.createElement("div")
     h.className = "hdr"
     h.textContent = c
     h.dataset.kind = "col"
     h.dataset.x = x
-    h.title = "Select column " + c
-    grid.appendChild(h)
+    h.title = "Select column " + (c || x + 1)
+    h.setAttribute("role", "columnheader")
+    h.dataset.y = -1
+    head.appendChild(h)
   })
   for (let y = 0; y < nR; y++) {
+    const row = addRow()
     const rh = document.createElement("div")
     rh.className = "hdr"
     rh.textContent = rows[y]
     rh.dataset.kind = "row"
     rh.dataset.y = y
-    rh.title = "Select row " + rows[y]
-    grid.appendChild(rh)
+    rh.title = "Select row " + (rows[y] || y + 1)
+    rh.setAttribute("role", "rowheader")
+    rh.dataset.x = -1
+    row.appendChild(rh)
     els.push([])
     for (let x = 0; x < nC; x++) {
       const cell = cells[y][x]
@@ -148,13 +196,43 @@ export default function (component) {
       el.style.backgroundColor = cell.color
       if (cell.border) el.style.borderColor = cell.border
       if (cell.tooltip) el.dataset.tip = cell.tooltip
-      grid.appendChild(el)
+      el.setAttribute("role", "gridcell")
+      el.setAttribute("aria-label", cell.description || cell.tooltip || cell.label || "empty")
+      el.setAttribute("aria-selected", String(isActive(cell)))
+      row.appendChild(el)
       els[y].push(el)
     }
   }
 
-  const drag = { active: false }
+  // Keyboard access: one tab stop (roving tabindex) over headers and wells; the
+  // focused position survives the re-render after a stroke
+  const prev = state.get(parentElement) || {}
+  const drag = { active: false, focus: prev.focus }
   state.set(parentElement, drag)
+  const visible = (el) => el.dataset.kind === "cell" || el.textContent !== ""
+    || el.dataset.kind === "all"
+  const targets = Array.from(grid.querySelectorAll("[data-kind]"))
+  const at = (x, y) => targets.find((el) => +el.dataset.x === x && +el.dataset.y === y)
+  targets.forEach((el) => {
+    if (!data.interactive) return
+    if (el.dataset.kind !== "cell") el.setAttribute("aria-label", el.title)
+    el.tabIndex = -1
+  })
+  const focusAt = (x, y, move) => {
+    const el = at(x, y)
+    if (!el) return false
+    targets.forEach((t) => { t.tabIndex = -1 })
+    el.tabIndex = 0
+    drag.focus = { x, y }
+    if (move) el.focus()
+    return true
+  }
+  if (data.interactive) {
+    const f = drag.focus
+    if (!(f && focusAt(f.x, f.y, !!prev.keyboard)))
+      focusAt(nR && nC ? 0 : -1, nR && nC ? 0 : -1, false)
+    drag.keyboard = false
+  }
 
   const hit = (ev) => {
     const root = grid.getRootNode()
@@ -165,8 +243,9 @@ export default function (component) {
   // Rectangle (inclusive) covered by a drag from the start target to the current target
   const rectFor = (start, cur) => {
     const sx = start.dataset.x, sy = start.dataset.y
-    const cx = cur.dataset.x !== undefined ? +cur.dataset.x : null
-    const cy = cur.dataset.y !== undefined ? +cur.dataset.y : null
+    // headers carry -1 for the axis they span
+    const cx = cur.dataset.x !== undefined && +cur.dataset.x >= 0 ? +cur.dataset.x : null
+    const cy = cur.dataset.y !== undefined && +cur.dataset.y >= 0 ? +cur.dataset.y : null
     if (start.dataset.kind === "all") return { r0: 0, r1: nR - 1, c0: 0, c1: nC - 1 }
     if (start.dataset.kind === "col") {
       const x1 = cx === null ? +sx : cx
@@ -198,10 +277,8 @@ export default function (component) {
     drag.start = t
     // Starting on a well already in the active group (or, for "Blank", a painted
     // blank) removes wells from it instead
-    const startCell = t.dataset.kind === "cell" ? cells[+t.dataset.y][+t.dataset.x] : null
-    drag.erase = !!startCell && (data.active_group === data.blank_option
-      ? !!startCell.painted
-      : startCell.group === data.active_group)
+    if (t.dataset.x !== undefined) focusAt(+t.dataset.x, +t.dataset.y, false)
+    drag.erase = eraseFrom(t)
     drag.rect = rectFor(t, t)
     grid.setPointerCapture(ev.pointerId)
     preview(drag.rect)
@@ -225,6 +302,48 @@ export default function (component) {
     const rect = drag.rect
     preview(null)
     if (!rect) return
+    commit(rect)
+  }
+
+  const eraseFrom = (t) => {
+    const startCell = t.dataset.kind === "cell" ? cells[+t.dataset.y][+t.dataset.x] : null
+    return !!startCell && (data.active_group === data.blank_option
+      ? !!startCell.painted
+      : startCell.group === data.active_group)
+  }
+
+  grid.onkeydown = (ev) => {
+    if (!data.interactive) return
+    const t = ev.target.closest ? ev.target.closest("[data-kind]") : null
+    if (!t) return
+    const x = +t.dataset.x, y = +t.dataset.y
+    const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key]
+    if (step) {
+      ev.preventDefault()
+      let nx = x + step[0], ny = y + step[1]
+      // skip header cells without text (e.g. the reactor grid has no labels)
+      let skipped = false
+      while (at(nx, ny) && !visible(at(nx, ny))) { nx += step[0]; ny += step[1]; skipped = true }
+      if (!focusAt(nx, ny, true) && skipped) {
+        // only empty headers that way: to the corner, or from it to the first well
+        if (t.dataset.kind === "all") focusAt(0, 0, true)
+        else focusAt(-1, -1, true)
+      }
+    } else if (ev.key === "Home" && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault()
+      focusAt(-1, -1, true)
+    } else if (ev.key === "Home" || ev.key === "End") {
+      ev.preventDefault()
+      focusAt(ev.key === "Home" ? 0 : nC - 1, Math.max(y, 0), true)
+    } else if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault()
+      drag.erase = eraseFrom(t)
+      drag.keyboard = true
+      commit(rectFor(t, t))
+    }
+  }
+
+  const commit = (rect) => {
     // Recolour immediately; Python stores the change and re-renders
     const blankMode = data.active_group === data.blank_option
     for (let y = rect.r0; y <= rect.r1; y++)
@@ -237,6 +356,7 @@ export default function (component) {
           cell.group = drag.erase ? data.default_group : data.active_group
         }
         recolour(els[y][x], cell, data.group_colors)
+        els[y][x].setAttribute("aria-selected", String(isActive(cell)))
       }
     setTriggerValue("painted", { ...rect, erase: drag.erase })
   }
@@ -270,7 +390,7 @@ def plate_painter(
     """Render the drag-to-paint plate map.
 
     cells: per well dict with label and color, and optionally border, tooltip,
-        group, blank, fixed_blank (blank from the plate map), painted (blank
+        description (accessible name, default: tooltip or label), group, blank, fixed_blank (blank from the plate map), painted (blank
         painted by the user) and included (missing keys are empty / False). When active_group is blank_option, strokes mark
         or unmark blanks instead of changing groups. on_paint runs (before the script body) when a stroke
         finishes; read the rectangle from ``st.session_state[key].painted`` as

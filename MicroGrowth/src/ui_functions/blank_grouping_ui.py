@@ -168,6 +168,8 @@ def _painter_cells(
             )
             blank = included and (fixed or painted)
             base = color_map.get(group, "#ffffff")
+            has_sample = sample not in {"", "False"}
+            state = [group] + (["blank"] if blank else [])
             out_row.append(
                 {
                     "label": well,
@@ -179,6 +181,12 @@ def _painter_cells(
                     "border": darken_hex_color(base, factor=0.72) if blank else None,
                     # Hover shows just the sample name
                     "tooltip": "" if sample == "False" else sample,
+                    # Screen readers: the well, its sample and its state
+                    "description": " · ".join(
+                        [well]
+                        + ([sample] if has_sample else [])
+                        + (state if included else ["not included"])
+                    ),
                     "group": group,
                     "blank": blank,
                     "fixed_blank": fixed,

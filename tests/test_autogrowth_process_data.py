@@ -244,4 +244,53 @@ def test_adjust_od_warns_when_median_anchors_cannot_define_a_scale():
     assert "fewer than two available OD readings" in warnings[1]
 
 
-# %%
+def _chibio_reads():
+    """Three reads of M0 round to 0 s with a 5 s rounding time."""
+    return pd.DataFrame(
+        {
+            "exp_time": [0.0, 1.0, 2.0, 60.0, 0.0, 60.0],
+            "od_measured": [0.1, 0.2, 0.6, 0.4, 0.5, 0.7],
+            "reactor": ["M0"] * 4 + ["M1"] * 2,
+        }
+    )
+
+
+@pytest.mark.parametrize("method, expected", [("median", 0.2), ("mean", 0.3)])
+def test_process_chibio_data_aggregates_duplicated_timepoints(
+    monkeypatch, method, expected
+):
+    shown = []
+    st = SimpleNamespace(session_state={}, error=shown.append, warning=shown.append)
+    monkeypatch.setattr(process_data, "st", st)
+
+    raw, wide, _ = process_data.process_chibio_data(
+        _chibio_reads(),
+        round_time=5,
+        aggregate_duplicated_rounded_timepoint_method=method,
+    )
+
+    assert len(raw) == 6  # the raw reads are kept
+    assert wide.index.tolist() == [0, 60]
+    assert wide["M0"].tolist() == pytest.approx([expected, 0.4])
+    assert wide["M1"].tolist() == pytest.approx([0.5, 0.7])
+    assert any(method in text for text in shown)
+
+
+def test_process_chibio_data_stops_on_duplicates_without_aggregation(monkeypatch):
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    from streamlit.testing.v1 import AppTest
+
+    def page(reads):
+        import streamlit as st
+        from process_data import process_chibio_data
+
+        process_chibio_data(
+            reads, round_time=5, aggregate_duplicated_rounded_timepoint=False
+        )
+        st.write("not reached")
+
+    app = AppTest.from_function(page, args=(_chibio_reads(),)).run(timeout=30)
+
+    assert "duplicated timepoints" in app.error[0].value
+    assert "Consider aggregating" in app.info[0].value
+    assert not any(m.value == "not reached" for m in app.markdown)
